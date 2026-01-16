@@ -1,0 +1,959 @@
+"""
+NASA AI Image Generator - Flask Backend
+Internal NASA AI Image Generation Web Application
+
+Powered by Google Gemini API for image generation.
+
+TODO: Replace authentication stub with NASA SSO/CAC integration
+"""
+
+import os
+import uuid
+import sqlite3
+import hashlib
+import secrets
+import base64
+from datetime import datetime, timedelta, UTC
+from functools import wraps
+from io import BytesIO
+
+from flask import (
+    Flask,
+    request,
+    jsonify,
+    render_template,
+    session,
+    send_from_directory,
+    g,
+)
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from werkzeug.security import check_password_hash, generate_password_hash
+from dotenv import load_dotenv
+from PIL import Image
+
+# Google Gemini API
+from google import genai
+from google.genai import types
+
+from watermark import apply_watermarks, validate_watermark_options
+
+# Load environment variables
+load_dotenv()
+
+app = Flask(__name__)
+app.secret_key = os.getenv("FLASK_SECRET_KEY", secrets.token_hex(32))
+
+# Configuration
+UPLOAD_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
+DATABASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nasa_imagery.db")
+MAX_PROMPT_LENGTH = 1000
+
+# Gemini API Configuration
+GEMINI_MODELS = {
+    "flash": "gemini-2.5-flash-image",  # Fast, efficient text-to-image
+    "pro": "gemini-3-pro-image-preview"  # Advanced high-quality generation
+}
+DEFAULT_MODEL = "flash"
+
+# Gemini supported aspect ratios
+ALLOWED_ASPECT_RATIOS = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9"]
+
+# Gemini supported resolutions (Pro model only for 4K)
+ALLOWED_RESOLUTIONS = ["1K", "2K"]
+
+# Style prompts - concatenated to user prompt (not displayed, saved as metadata)
+STYLE_PROMPTS = {
+    "none": "",
+    "digital_art": "Digital art with a surreal, AI-generated aesthetic. Vibrant gradients, ethereal glow, smooth impossible geometries, and dreamlike atmosphere.",
+    "retro_futuristic": "Synthwave style with neon pink and cyan colors, chrome reflections, retro-futuristic 80s aesthetic, glowing grid lines, and dramatic backlighting.",
+    "illustrated": "Anime art style with cel shading, vibrant colors, expressive features, clean linework, and dynamic composition in the style of Japanese animation.",
+    "3d_render": "High-quality 3D render with soft global illumination, subtle subsurface scattering, clean materials, and a polished CGI appearance.",
+    "watercolor": "Traditional watercolor painting style with soft edges, visible paper texture, gentle color bleeds, and delicate brushwork.",
+    "studio_photo": "Professional studio photograph with controlled three-point lighting, shallow depth of field, crisp focus, and clean neutral background. Shot on high-end DSLR.",
+    "editorial": "High-end editorial photography style with dramatic directional lighting, rich contrast, magazine-quality retouching, and cinematic color grading.",
+    "product_photo": "Professional e-commerce product photography on seamless white background, soft even lighting, sharp focus throughout, color-accurate, ultra-clean presentation.",
+    "infographic": "Clean corporate infographic style with flat design, professional color palette, clear visual hierarchy, modern sans-serif typography, and business-appropriate aesthetics.",
+    "icon": "Minimalist flat design icon style with simple geometric shapes, limited color palette, clean lines, and scalable vector-like appearance.",
+    "presentation": "Professional presentation slide graphic with clean layout, subtle gradients, corporate-friendly colors, ample white space, and modern business design.",
+    "technical": "Clear technical diagram style with precise lines, labeled components, neutral color coding, professional annotations, and instructional clarity."
+}
+
+# Ensure upload folder exists
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+# Rate limiting
+limiter = Limiter(
+    key_func=get_remote_address,
+    app=app,
+    default_limits=["200 per day", "50 per hour"],
+    storage_uri="memory://",
+)
+
+# Google Gemini client
+gemini_client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
+
+
+# =============================================================================
+# Database Setup
+# =============================================================================
+
+def get_db():
+    """Get database connection for current request."""
+    if "db" not in g:
+        g.db = sqlite3.connect(DATABASE)
+        g.db.row_factory = sqlite3.Row
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(exception):
+    """Close database connection at end of request."""
+    db = g.pop("db", None)
+    if db is not None:
+        db.close()
+
+
+def init_db():
+    """Initialize the database schema."""
+    db = sqlite3.connect(DATABASE)
+    cursor = db.cursor()
+
+    # Users table
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            last_login TIMESTAMP
+        )
+    """)
+
+    # Generated images table (updated for Gemini API)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS images (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            aspect_ratio TEXT NOT NULL DEFAULT '1:1',
+            resolution TEXT NOT NULL DEFAULT '1K',
+            model TEXT NOT NULL DEFAULT 'flash',
+            style TEXT NOT NULL DEFAULT 'none',
+            generation_mode TEXT DEFAULT 'text-to-image',
+            source_image_id TEXT,
+            watermarks TEXT NOT NULL,
+            shared INTEGER DEFAULT 1,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        )
+    """)
+
+    # Generation logs table (for audit/governance)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS generation_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            watermarks TEXT NOT NULL,
+            ip_address TEXT,
+            user_agent TEXT,
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            status TEXT NOT NULL,
+            error_message TEXT
+        )
+    """)
+
+    # One-time codes table (for email auth stub)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS auth_codes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT NOT NULL,
+            code TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            used INTEGER DEFAULT 0
+        )
+    """)
+
+    db.commit()
+    db.close()
+
+
+# =============================================================================
+# Authentication
+# =============================================================================
+# TODO: Replace this authentication stub with NASA SSO/CAC integration
+# This is a placeholder for development purposes only.
+# Production deployment MUST use NASA's official authentication systems.
+
+def login_required(f):
+    """Decorator to require authentication for endpoints."""
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if "user_id" not in session:
+            return jsonify({"error": "Authentication required"}), 401
+        return f(*args, **kwargs)
+    return decorated_function
+
+
+@app.route("/api/auth/register", methods=["POST"])
+@limiter.limit("5 per hour")
+def register():
+    """
+    Register a new user account.
+    TODO: Replace with NASA SSO - this is a development stub.
+    """
+    data = request.get_json()
+    email = data.get("email", "").strip().lower()
+    password = data.get("password", "")
+
+    # Validate email format (basic check)
+    if not email or "@" not in email:
+        return jsonify({"error": "Invalid email address"}), 400
+
+    # For dev purposes, require @nasa.gov email
+    if not email.endswith("@nasa.gov"):
+        return jsonify({"error": "Only @nasa.gov email addresses are allowed"}), 400
+
+    if len(password) < 8:
+        return jsonify({"error": "Password must be at least 8 characters"}), 400
+
+    db = get_db()
+    cursor = db.cursor()
+
+    # Check if user exists
+    cursor.execute("SELECT id FROM users WHERE email = ?", (email,))
+    if cursor.fetchone():
+        return jsonify({"error": "Email already registered"}), 400
+
+    # Create user
+    user_id = str(uuid.uuid4())
+    password_hash = generate_password_hash(password)
+
+    cursor.execute(
+        "INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)",
+        (user_id, email, password_hash)
+    )
+    db.commit()
+
+    return jsonify({"message": "Registration successful", "user_id": user_id}), 201
+
+
+@app.route("/api/auth/login", methods=["POST"])
+@limiter.limit("10 per minute")
+def login():
+    """
+    Login with email and password.
+    TODO: Replace with NASA SSO/CAC - this is a development stub.
+    """
+    data = request.get_json()
+    email = data.get("email", "").strip().lower()
+    password = data.get("password", "")
+
+    # Dev bypass password (for testing only)
+    dev_password = os.getenv("DEV_AUTH_PASSWORD")
+
+    db = get_db()
+    cursor = db.cursor()
+
+    cursor.execute("SELECT id, password_hash FROM users WHERE email = ?", (email,))
+    user = cursor.fetchone()
+
+    if not user:
+        # For dev mode, auto-create user if using dev password
+        if dev_password and password == dev_password and email.endswith("@nasa.gov"):
+            user_id = str(uuid.uuid4())
+            password_hash = generate_password_hash(password)
+            cursor.execute(
+                "INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)",
+                (user_id, email, password_hash)
+            )
+            db.commit()
+            session["user_id"] = user_id
+            session["email"] = email
+            return jsonify({"message": "Login successful (dev mode)", "user_id": user_id})
+
+        return jsonify({"error": "Invalid credentials"}), 401
+
+    # Check password (or dev password)
+    if check_password_hash(user["password_hash"], password) or (dev_password and password == dev_password):
+        session["user_id"] = user["id"]
+        session["email"] = email
+
+        # Update last login
+        cursor.execute(
+            "UPDATE users SET last_login = ? WHERE id = ?",
+            (datetime.now(UTC), user["id"])
+        )
+        db.commit()
+
+        return jsonify({"message": "Login successful", "user_id": user["id"]})
+
+    return jsonify({"error": "Invalid credentials"}), 401
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def logout():
+    """Log out the current user."""
+    session.clear()
+    return jsonify({"message": "Logged out successfully"})
+
+
+@app.route("/api/auth/status", methods=["GET"])
+def auth_status():
+    """Check current authentication status."""
+    if "user_id" in session:
+        return jsonify({
+            "authenticated": True,
+            "user_id": session["user_id"],
+            "email": session.get("email", "")
+        })
+    return jsonify({"authenticated": False})
+
+
+# =============================================================================
+# Image Generation
+# =============================================================================
+
+def log_generation(user_id, prompt, watermarks, status, error_message=None):
+    """Log image generation attempt for audit purposes."""
+    db = get_db()
+    cursor = db.cursor()
+    cursor.execute(
+        """INSERT INTO generation_logs
+           (user_id, prompt, watermarks, ip_address, user_agent, status, error_message)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (
+            user_id,
+            prompt,
+            ",".join(watermarks),
+            request.remote_addr,
+            request.user_agent.string[:500] if request.user_agent else None,
+            status,
+            error_message
+        )
+    )
+    db.commit()
+
+
+@app.route("/api/generate", methods=["POST"])
+@login_required
+@limiter.limit("10 per minute")
+def generate_image():
+    """
+    Generate an AI image using Google Gemini API with mandatory watermarks.
+    Supports both text-to-image and image-to-image generation.
+    Supports batch generation (1-4 images at a time).
+    """
+    data = request.get_json()
+    user_id = session["user_id"]
+    email = session.get("email", user_id)
+
+    # Extract and validate parameters
+    prompt = data.get("prompt", "").strip()
+    aspect_ratio = data.get("aspect_ratio", "1:1")
+    resolution = data.get("resolution", "1K")
+    model_type = data.get("model", DEFAULT_MODEL)
+    style = data.get("style", "none")
+    generation_mode = data.get("mode", "text-to-image")
+    # Support both single source_image (legacy) and multiple source_images
+    source_images_data = data.get("source_images", [])  # Array of base64 encoded images
+    if not source_images_data and data.get("source_image"):
+        source_images_data = [data.get("source_image")]  # Legacy single image support
+    num_images = min(max(int(data.get("num_images", 1)), 1), 4)  # Clamp to 1-4
+    watermark_options = data.get("watermarks", ["nasa"])
+    watermark_position = data.get("watermark_position", "bottom-right")
+    watermark_size = data.get("watermark_size", "medium")
+    watermark_opacity = data.get("watermark_opacity", "medium")
+
+    # Validate watermark settings
+    valid_positions = ["bottom-right", "bottom-left", "top-right", "top-left", "center"]
+    valid_sizes = ["small", "medium", "large"]
+    valid_opacities = ["light", "medium", "strong"]
+
+    if watermark_position not in valid_positions:
+        watermark_position = "bottom-right"
+    if watermark_size not in valid_sizes:
+        watermark_size = "medium"
+    if watermark_opacity not in valid_opacities:
+        watermark_opacity = "medium"
+
+    # Validate style and get style prompt
+    if style not in STYLE_PROMPTS:
+        style = "none"
+    style_prompt = STYLE_PROMPTS.get(style, "")
+
+    # Validate prompt
+    if not prompt:
+        return jsonify({"error": "Prompt is required"}), 400
+
+    if len(prompt) > MAX_PROMPT_LENGTH:
+        return jsonify({"error": f"Prompt exceeds maximum length of {MAX_PROMPT_LENGTH} characters"}), 400
+
+    # Validate aspect ratio
+    if aspect_ratio not in ALLOWED_ASPECT_RATIOS:
+        return jsonify({"error": f"Invalid aspect ratio. Allowed: {ALLOWED_ASPECT_RATIOS}"}), 400
+
+    # Validate resolution
+    if resolution not in ALLOWED_RESOLUTIONS:
+        return jsonify({"error": f"Invalid resolution. Allowed: {ALLOWED_RESOLUTIONS}"}), 400
+
+    # Validate model
+    if model_type not in GEMINI_MODELS:
+        model_type = DEFAULT_MODEL
+
+    # ENFORCE mandatory watermarks - server-side validation
+    watermark_options = validate_watermark_options(watermark_options)
+
+    try:
+        # Prepare generation config
+        generation_config = types.GenerateContentConfig(
+            response_modalities=['TEXT', 'IMAGE']
+        )
+
+        # For image-to-image, process and save source images (supports multiple)
+        source_images = []
+        source_image_filenames = []
+        if generation_mode == "image-to-image" and source_images_data:
+            for idx, img_data in enumerate(source_images_data[:4]):  # Max 4 source images
+                # Decode base64 image
+                if "," in img_data:
+                    img_data = img_data.split(",")[1]
+                image_bytes = base64.b64decode(img_data)
+                source_img = Image.open(BytesIO(image_bytes))
+                source_images.append(source_img)
+
+                # Save each source image for reference
+                source_img_id = str(uuid.uuid4())
+                source_img_filename = f"source_{source_img_id}.png"
+                source_filepath = os.path.join(UPLOAD_FOLDER, source_img_filename)
+                # Convert to RGB if necessary and save
+                if source_img.mode in ('RGBA', 'P'):
+                    source_img_rgb = source_img.convert('RGB')
+                    source_img_rgb.save(source_filepath, "PNG")
+                else:
+                    source_img.save(source_filepath, "PNG")
+                source_image_filenames.append(source_img_filename)
+
+        # Store first source image filename for backwards compatibility in DB
+        source_image_filename = source_image_filenames[0] if source_image_filenames else None
+
+        # Prepare the full prompt (with style and aspect ratio)
+        aspect_instruction = f"Generate this image in {aspect_ratio} aspect ratio."
+        if style_prompt:
+            full_prompt = f"{prompt}. {aspect_instruction} {style_prompt}"
+        else:
+            full_prompt = f"{prompt}. {aspect_instruction}"
+
+        # Generate images (batch support)
+        generated_images = []
+        model_name = GEMINI_MODELS[model_type]
+        db = get_db()
+        cursor = db.cursor()
+        timestamp = datetime.now(UTC)
+
+        for i in range(num_images):
+            # Prepare content for generation
+            contents = []
+
+            # For image-to-image, include all source images
+            for source_img in source_images:
+                contents.append(source_img)
+
+            # Add the text prompt
+            contents.append(full_prompt)
+
+            # Call Google Gemini API
+            response = gemini_client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=generation_config
+            )
+
+            # Extract generated image from response
+            generated_image = None
+            response_text = None
+
+            for part in response.candidates[0].content.parts:
+                if part.inline_data is not None:
+                    # Decode the image data
+                    image_bytes = part.inline_data.data
+                    generated_image = Image.open(BytesIO(image_bytes))
+                elif part.text is not None:
+                    response_text = part.text
+
+            if generated_image is None:
+                raise Exception("No image was generated. The API may have returned only text.")
+
+            # Apply watermarks (MANDATORY)
+            watermarked_image = apply_watermarks(
+                generated_image,
+                user_id=email,
+                watermark_options=watermark_options,
+                timestamp=timestamp,
+                position=watermark_position,
+                size=watermark_size,
+                opacity=watermark_opacity
+            )
+
+            # Generate unique filename
+            image_id = str(uuid.uuid4())
+            filename = f"{image_id}.png"
+            filepath = os.path.join(UPLOAD_FOLDER, filename)
+
+            # Save watermarked image as PNG to preserve quality
+            watermarked_image.save(filepath, "PNG")
+
+            # Save metadata to database (shared=1 by default - opt-out model)
+            cursor.execute(
+                """INSERT INTO images
+                   (id, user_id, filename, prompt, aspect_ratio, resolution, model, style, generation_mode, source_image_id, watermarks, shared, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
+                (
+                    image_id,
+                    user_id,
+                    filename,
+                    prompt,
+                    aspect_ratio,
+                    resolution,
+                    model_type,
+                    style,
+                    generation_mode,
+                    source_image_filename,  # Store filename of source image
+                    ",".join(watermark_options),
+                    timestamp
+                )
+            )
+
+            generated_images.append({
+                "image_id": image_id,
+                "image_url": f"/uploads/{filename}",
+                "prompt": prompt,
+                "response_text": response_text,
+                "aspect_ratio": aspect_ratio,
+                "resolution": resolution,
+                "model": model_type,
+                "style": style,
+                "mode": generation_mode,
+                "source_image_url": f"/uploads/{source_image_filename}" if source_image_filename else None,
+                "watermarks": watermark_options,
+                "shared": True,
+                "created_at": timestamp.isoformat()
+            })
+
+        db.commit()
+
+        # Log successful generation
+        log_generation(user_id, prompt, watermark_options, "success")
+
+        # Return response - single image format for backwards compatibility, batch format for multiple
+        if len(generated_images) == 1:
+            return jsonify({
+                "success": True,
+                **generated_images[0]
+            })
+        else:
+            return jsonify({
+                "success": True,
+                "images": generated_images,
+                "count": len(generated_images)
+            })
+
+    except Exception as e:
+        error_msg = str(e)
+        # Print full error to console for debugging
+        print(f"[ERROR] Image generation failed: {error_msg}")
+        import traceback
+        traceback.print_exc()
+
+        log_generation(user_id, prompt, watermark_options, "error", error_msg)
+
+        # Check for specific error types
+        if "SAFETY" in error_msg.upper() or "BLOCKED" in error_msg.upper():
+            return jsonify({"error": "Content was blocked by safety filters", "details": error_msg}), 400
+        elif "RATE" in error_msg.upper() or "QUOTA" in error_msg.upper() or "429" in error_msg:
+            return jsonify({"error": "API rate limit exceeded. Please try again later.", "details": error_msg}), 429
+        elif "404" in error_msg or "NOT_FOUND" in error_msg.upper():
+            return jsonify({"error": "Model not found. The image generation model may not be available.", "details": error_msg}), 400
+        else:
+            return jsonify({"error": "Failed to generate image", "details": error_msg}), 500
+
+
+# =============================================================================
+# Image Management
+# =============================================================================
+
+@app.route("/uploads/<filename>")
+@login_required
+def serve_image(filename):
+    """Serve uploaded images (authenticated only)."""
+    # Sanitize filename to prevent directory traversal
+    if ".." in filename or "/" in filename or "\\" in filename:
+        return jsonify({"error": "Invalid filename"}), 400
+
+    return send_from_directory(UPLOAD_FOLDER, filename)
+
+
+@app.route("/api/images/my", methods=["GET"])
+@login_required
+def get_my_images():
+    """Get all images for the current user."""
+    user_id = session["user_id"]
+    db = get_db()
+    cursor = db.cursor()
+
+    cursor.execute(
+        """SELECT id, filename, prompt, aspect_ratio, resolution, model, style, generation_mode, source_image_id, watermarks, shared, created_at
+           FROM images WHERE user_id = ? ORDER BY created_at DESC""",
+        (user_id,)
+    )
+
+    images = []
+    for row in cursor.fetchall():
+        source_img = row["source_image_id"]
+        images.append({
+            "id": row["id"],
+            "url": f"/uploads/{row['filename']}",
+            "prompt": row["prompt"],
+            "aspect_ratio": row["aspect_ratio"],
+            "resolution": row["resolution"],
+            "model": row["model"],
+            "style": row["style"] if row["style"] else "none",
+            "mode": row["generation_mode"],
+            "source_image_url": f"/uploads/{source_img}" if source_img else None,
+            "watermarks": row["watermarks"].split(","),
+            "shared": bool(row["shared"]),
+            "created_at": row["created_at"]
+        })
+
+    return jsonify({"images": images})
+
+
+@app.route("/api/images/community", methods=["GET"])
+@login_required
+def get_community_images():
+    """Get all shared community images."""
+    db = get_db()
+    cursor = db.cursor()
+
+    cursor.execute(
+        """SELECT i.id, i.filename, i.prompt, i.aspect_ratio, i.resolution, i.model, i.style,
+                  i.generation_mode, i.source_image_id, i.watermarks, i.created_at, u.email
+           FROM images i
+           JOIN users u ON i.user_id = u.id
+           WHERE i.shared = 1
+           ORDER BY i.created_at DESC
+           LIMIT 100"""
+    )
+
+    images = []
+    for row in cursor.fetchall():
+        # Anonymize email for display
+        email = row["email"]
+        display_name = email.split("@")[0] if email else "Anonymous"
+        source_img = row["source_image_id"]
+
+        images.append({
+            "id": row["id"],
+            "url": f"/uploads/{row['filename']}",
+            "prompt": row["prompt"],
+            "aspect_ratio": row["aspect_ratio"],
+            "resolution": row["resolution"],
+            "model": row["model"],
+            "style": row["style"] if row["style"] else "none",
+            "mode": row["generation_mode"],
+            "source_image_url": f"/uploads/{source_img}" if source_img else None,
+            "watermarks": row["watermarks"].split(","),
+            "created_at": row["created_at"],
+            "creator": display_name
+        })
+
+    return jsonify({"images": images})
+
+
+@app.route("/api/images/<image_id>", methods=["GET"])
+@login_required
+def get_image_details(image_id):
+    """Get details for a specific image."""
+    user_id = session["user_id"]
+    db = get_db()
+    cursor = db.cursor()
+
+    cursor.execute(
+        """SELECT id, user_id, filename, prompt, aspect_ratio, resolution, model, style, generation_mode, source_image_id, watermarks, shared, created_at
+           FROM images WHERE id = ?""",
+        (image_id,)
+    )
+
+    row = cursor.fetchone()
+    if not row:
+        return jsonify({"error": "Image not found"}), 404
+
+    # Check if user owns the image or if it's shared
+    if row["user_id"] != user_id and not row["shared"]:
+        return jsonify({"error": "Access denied"}), 403
+
+    source_img = row["source_image_id"]
+    return jsonify({
+        "id": row["id"],
+        "url": f"/uploads/{row['filename']}",
+        "prompt": row["prompt"],
+        "aspect_ratio": row["aspect_ratio"],
+        "resolution": row["resolution"],
+        "model": row["model"],
+        "style": row["style"] if row["style"] else "none",
+        "mode": row["generation_mode"],
+        "source_image_url": f"/uploads/{source_img}" if source_img else None,
+        "watermarks": row["watermarks"].split(","),
+        "shared": bool(row["shared"]),
+        "created_at": row["created_at"],
+        "is_owner": row["user_id"] == user_id
+    })
+
+
+@app.route("/api/images/<image_id>/share", methods=["POST"])
+@login_required
+def toggle_share_image(image_id):
+    """Toggle sharing status of an image."""
+    user_id = session["user_id"]
+    db = get_db()
+    cursor = db.cursor()
+
+    # Verify ownership
+    cursor.execute(
+        "SELECT user_id, shared FROM images WHERE id = ?",
+        (image_id,)
+    )
+    row = cursor.fetchone()
+
+    if not row:
+        return jsonify({"error": "Image not found"}), 404
+
+    if row["user_id"] != user_id:
+        return jsonify({"error": "Access denied"}), 403
+
+    new_shared = 0 if row["shared"] else 1
+    cursor.execute(
+        "UPDATE images SET shared = ? WHERE id = ?",
+        (new_shared, image_id)
+    )
+    db.commit()
+
+    return jsonify({
+        "success": True,
+        "shared": bool(new_shared),
+        "message": "Image shared with community" if new_shared else "Image removed from community"
+    })
+
+
+@app.route("/api/images/<image_id>", methods=["DELETE"])
+@login_required
+def delete_image(image_id):
+    """Delete an image."""
+    user_id = session["user_id"]
+    db = get_db()
+    cursor = db.cursor()
+
+    # Verify ownership
+    cursor.execute(
+        "SELECT user_id, filename FROM images WHERE id = ?",
+        (image_id,)
+    )
+    row = cursor.fetchone()
+
+    if not row:
+        return jsonify({"error": "Image not found"}), 404
+
+    if row["user_id"] != user_id:
+        return jsonify({"error": "Access denied"}), 403
+
+    # Delete file
+    filepath = os.path.join(UPLOAD_FOLDER, row["filename"])
+    if os.path.exists(filepath):
+        os.remove(filepath)
+
+    # Delete database record
+    cursor.execute("DELETE FROM images WHERE id = ?", (image_id,))
+    db.commit()
+
+    return jsonify({"success": True, "message": "Image deleted"})
+
+
+# =============================================================================
+# Usage Statistics
+# =============================================================================
+
+@app.route("/api/usage", methods=["GET"])
+@login_required
+def get_usage_stats():
+    """Get usage statistics for the current user."""
+    user_id = session["user_id"]
+    email = session.get("email", "")
+    db = get_db()
+    cursor = db.cursor()
+
+    # Get user info
+    cursor.execute(
+        "SELECT created_at, last_login FROM users WHERE id = ?",
+        (user_id,)
+    )
+    user_row = cursor.fetchone()
+    account_created = user_row["created_at"] if user_row else None
+    last_active = user_row["last_login"] if user_row else None
+
+    # Get total images count
+    cursor.execute(
+        "SELECT COUNT(*) as count FROM images WHERE user_id = ?",
+        (user_id,)
+    )
+    total_images = cursor.fetchone()["count"]
+
+    # Get shared images count
+    cursor.execute(
+        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND shared = 1",
+        (user_id,)
+    )
+    shared_images = cursor.fetchone()["count"]
+
+    # Get images generated today
+    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    cursor.execute(
+        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND date(created_at) = ?",
+        (user_id, today)
+    )
+    today_images = cursor.fetchone()["count"]
+
+    # Get images generated this week
+    week_ago = (datetime.now(UTC) - timedelta(days=7)).strftime("%Y-%m-%d")
+    cursor.execute(
+        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND date(created_at) >= ?",
+        (user_id, week_ago)
+    )
+    week_images = cursor.fetchone()["count"]
+
+    # Get usage by mode
+    cursor.execute(
+        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND generation_mode = 'text-to-image'",
+        (user_id,)
+    )
+    text_to_image = cursor.fetchone()["count"]
+
+    cursor.execute(
+        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND generation_mode = 'image-to-image'",
+        (user_id,)
+    )
+    image_to_image = cursor.fetchone()["count"]
+
+    # Get usage by model
+    cursor.execute(
+        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND model = 'flash'",
+        (user_id,)
+    )
+    model_flash = cursor.fetchone()["count"]
+
+    cursor.execute(
+        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND model = 'pro'",
+        (user_id,)
+    )
+    model_pro = cursor.fetchone()["count"]
+
+    # Get rate limit usage from generation logs
+    now = datetime.now(UTC)
+    minute_ago = (now - timedelta(minutes=1)).isoformat()
+    hour_ago = (now - timedelta(hours=1)).isoformat()
+
+    cursor.execute(
+        "SELECT COUNT(*) as count FROM generation_logs WHERE user_id = ? AND timestamp >= ? AND status = 'success'",
+        (user_id, minute_ago)
+    )
+    rate_minute = cursor.fetchone()["count"]
+
+    cursor.execute(
+        "SELECT COUNT(*) as count FROM generation_logs WHERE user_id = ? AND timestamp >= ? AND status = 'success'",
+        (user_id, hour_ago)
+    )
+    rate_hour = cursor.fetchone()["count"]
+
+    cursor.execute(
+        "SELECT COUNT(*) as count FROM generation_logs WHERE user_id = ? AND date(timestamp) = ? AND status = 'success'",
+        (user_id, today)
+    )
+    rate_day = cursor.fetchone()["count"]
+
+    # Calculate storage used (approximate based on file sizes)
+    storage_used = 0
+    cursor.execute(
+        "SELECT filename FROM images WHERE user_id = ?",
+        (user_id,)
+    )
+    for row in cursor.fetchall():
+        filepath = os.path.join(UPLOAD_FOLDER, row["filename"])
+        if os.path.exists(filepath):
+            storage_used += os.path.getsize(filepath)
+
+    return jsonify({
+        "email": email,
+        "user_id": user_id,
+        "account_created": account_created,
+        "last_active": last_active,
+        "total_images": total_images,
+        "shared_images": shared_images,
+        "today_images": today_images,
+        "week_images": week_images,
+        "text_to_image": text_to_image,
+        "image_to_image": image_to_image,
+        "model_flash": model_flash,
+        "model_pro": model_pro,
+        "rate_minute": rate_minute,
+        "rate_hour": rate_hour,
+        "rate_day": rate_day,
+        "storage_used_bytes": storage_used
+    })
+
+
+# =============================================================================
+# Frontend Routes
+# =============================================================================
+
+@app.route("/")
+def index():
+    """Serve the main application page."""
+    return render_template("index.html")
+
+
+# =============================================================================
+# Error Handlers
+# =============================================================================
+
+@app.errorhandler(429)
+def ratelimit_handler(e):
+    """Handle rate limit exceeded errors."""
+    return jsonify({
+        "error": "Rate limit exceeded",
+        "message": str(e.description)
+    }), 429
+
+
+@app.errorhandler(500)
+def internal_error(e):
+    """Handle internal server errors."""
+    return jsonify({
+        "error": "Internal server error",
+        "message": "An unexpected error occurred"
+    }), 500
+
+
+# =============================================================================
+# Application Entry Point
+# =============================================================================
+
+if __name__ == "__main__":
+    init_db()
+    print("=" * 60)
+    print("NASA AI Image Generator - Development Server")
+    print("=" * 60)
+    print("WARNING: This is a development server.")
+    print("TODO: Replace auth stub with NASA SSO/CAC for production")
+    print("=" * 60)
+    app.run(debug=True, host="0.0.0.0", port=5001)

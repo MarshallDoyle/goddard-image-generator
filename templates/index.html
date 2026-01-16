@@ -1,0 +1,770 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
+    <title>NASA AI Image Generator</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/styles.css">
+    <link rel="icon" href="/static/images/nasa-meatball.png" type="image/png">
+</head>
+<body>
+    <!-- Login Screen -->
+    <div id="login-screen" class="login-container">
+        <div class="login-box">
+            <div class="login-logo">
+                <img src="/static/images/nasa-meatball.png" alt="NASA">
+            </div>
+            <h1>NASA AI Image Generator</h1>
+            <p class="login-subtitle">AI-powered image generation for NASA teams</p>
+
+            <form id="login-form">
+                <div class="form-group">
+                    <label for="email">Email</label>
+                    <input type="email" id="email" placeholder="name@nasa.gov" required>
+                </div>
+                <div class="form-group">
+                    <label for="password">Password</label>
+                    <input type="password" id="password" placeholder="Enter your password" required>
+                </div>
+                <button type="submit" class="btn btn-primary btn-full btn-large">Sign In</button>
+            </form>
+
+            <div id="login-error" class="error-message hidden"></div>
+
+            <p class="login-note">
+                <!-- TODO: Replace with NASA SSO/CAC authentication -->
+                Development environment: Use any @nasa.gov email
+            </p>
+        </div>
+    </div>
+
+    <!-- Main Application -->
+    <div id="app-container" class="app-container hidden">
+        <!-- Sidebar -->
+        <aside class="sidebar">
+            <div class="sidebar-header">
+                <div class="app-branding">
+                    <img src="/static/images/nasa-meatball.png" alt="NASA" class="nasa-logo">
+                    <span class="app-branding-title">AI Image Generator</span>
+                </div>
+            </div>
+
+            <nav class="sidebar-nav">
+                <button class="nav-item active" data-tab="generate">
+                    <span class="nav-icon">&#10024;</span>
+                    Generate
+                </button>
+                <button class="nav-item" data-tab="my-images">
+                    <span class="nav-icon">&#128444;</span>
+                    My Images
+                </button>
+                <button class="nav-item" data-tab="shared-gallery">
+                    <span class="nav-icon">&#127760;</span>
+                    Shared Gallery
+                </button>
+
+                <div class="nav-divider"></div>
+
+                <button class="nav-item" data-tab="get-started">
+                    <span class="nav-icon">&#128218;</span>
+                    Get Started
+                </button>
+                <button class="nav-item" data-tab="usage">
+                    <span class="nav-icon">&#128202;</span>
+                    Usage
+                </button>
+                <button class="nav-item" data-tab="help">
+                    <span class="nav-icon">&#10067;</span>
+                    Help
+                </button>
+                <a href="https://claude.ai/new" target="_blank" class="nav-item nav-link">
+                    <span class="nav-icon">&#128172;</span>
+                    NASA-CHAT
+                </a>
+            </nav>
+
+            <div class="sidebar-footer">
+                <div class="user-info">
+                    <div class="user-avatar" id="user-avatar">U</div>
+                    <span id="user-email">user@nasa.gov</span>
+                </div>
+                <button id="logout-btn" class="btn btn-ghost btn-small btn-full">Sign Out</button>
+            </div>
+        </aside>
+
+        <!-- Main Content Area -->
+        <main class="main-content">
+            <!-- Generate Tab -->
+            <section id="tab-generate" class="tab-content active">
+                <div class="content-header">
+                    <h2>Create an Image</h2>
+                    <p>Generate from text or modify an existing image</p>
+                </div>
+
+                <div class="generate-container">
+                    <!-- Mode Selection Tabs -->
+                    <div class="mode-tabs">
+                        <button class="mode-tab active" data-mode="text-to-image">
+                            <span class="mode-icon">&#9998;</span>
+                            Text to Image
+                        </button>
+                        <button class="mode-tab" data-mode="image-to-image">
+                            <span class="mode-icon">&#128444;</span>
+                            Image to Image
+                        </button>
+                    </div>
+
+                    <!-- Image Upload Section (hidden by default) -->
+                    <div id="image-upload-section" class="image-upload-section hidden">
+                        <div class="upload-header">
+                            <span class="upload-title">Reference Images</span>
+                            <span class="upload-count" id="upload-count">0/4 images</span>
+                        </div>
+                        <div class="multi-upload-container" id="multi-upload-container">
+                            <!-- Uploaded images will appear here -->
+                            <div class="upload-area upload-add-btn" id="upload-area">
+                                <input type="file" id="image-upload" accept="image/*" multiple hidden>
+                                <div class="upload-placeholder" id="upload-placeholder">
+                                    <span class="upload-icon">&#43;</span>
+                                    <p>Add Images</p>
+                                    <span class="upload-hint">Up to 4 images, PNG/JPG</span>
+                                </div>
+                            </div>
+                        </div>
+                        <p class="upload-tip">Add multiple reference images to combine elements or use as style references.</p>
+                    </div>
+
+                    <!-- Prompt Input (Chat-style) -->
+                    <div class="prompt-section">
+                        <div class="prompt-input-wrapper">
+                            <textarea
+                                id="prompt"
+                                placeholder="A photograph of the International Space Station orbiting Earth at sunset, with the aurora borealis visible below..."
+                                maxlength="1000"
+                            ></textarea>
+                            <div class="prompt-actions">
+                                <span class="prompt-meta"><span id="char-count">0</span>/1000</span>
+                                <button id="generate-btn" class="generate-btn" type="button">
+                                    <span class="btn-text">Generate</span>
+                                    <span class="btn-loading hidden">
+                                        <span class="spinner"></span>
+                                    </span>
+                                    <span class="btn-icon">&#10148;</span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Options Panel -->
+                    <div class="options-panel">
+                        <div class="options-header">
+                            <span class="options-title">Image Settings</span>
+                        </div>
+
+                        <div class="options-grid">
+                            <div class="option-group">
+                                <label for="aspect-ratio">Aspect Ratio</label>
+                                <select id="aspect-ratio">
+                                    <option value="1:1">Square (1:1)</option>
+                                    <option value="16:9">Wide Landscape (16:9)</option>
+                                    <option value="9:16">Tall Portrait (9:16)</option>
+                                    <option value="4:3">Standard (4:3)</option>
+                                    <option value="3:4">Portrait (3:4)</option>
+                                    <option value="3:2">Photo (3:2)</option>
+                                    <option value="2:3">Photo Portrait (2:3)</option>
+                                    <option value="4:5">Instagram (4:5)</option>
+                                    <option value="5:4">Landscape (5:4)</option>
+                                </select>
+                            </div>
+
+                            <div class="option-group">
+                                <label for="resolution">Resolution</label>
+                                <select id="resolution">
+                                    <option value="1K">Standard (1K)</option>
+                                    <option value="2K">High Definition (2K)</option>
+                                </select>
+                            </div>
+
+                            <div class="option-group">
+                                <label for="model">Model</label>
+                                <select id="model">
+                                    <option value="flash">Gemini 2.5 Flash (Fast)</option>
+                                    <option value="pro">Gemini 3 Pro (Quality)</option>
+                                </select>
+                            </div>
+
+                            <div class="option-group option-group-wide">
+                                <label for="style">Style</label>
+                                <select id="style">
+                                    <option value="none">No Style Selected</option>
+                                    <option value="digital_art">Digital Art</option>
+                                    <option value="retro_futuristic">Retro Futuristic</option>
+                                    <option value="illustrated">Illustrated</option>
+                                    <option value="3d_render">3D Render</option>
+                                    <option value="watercolor">Watercolor</option>
+                                    <option value="studio_photo">Studio Photo</option>
+                                    <option value="editorial">Editorial</option>
+                                    <option value="product_photo">Product Photo</option>
+                                    <option value="infographic">Infographic</option>
+                                    <option value="icon">Icon</option>
+                                    <option value="presentation">Presentation Graphic</option>
+                                    <option value="technical">Technical Diagram</option>
+                                </select>
+                            </div>
+
+                            <div class="option-group">
+                                <label for="num-images">Number of Images</label>
+                                <select id="num-images">
+                                    <option value="1">1 Image</option>
+                                    <option value="2">2 Images</option>
+                                    <option value="3">3 Images</option>
+                                    <option value="4">4 Images</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <!-- Watermark Options -->
+                        <div class="watermark-section">
+                            <div class="watermark-header">
+                                <span class="watermark-icon">&#128274;</span>
+                                <div class="watermark-info">
+                                    <h4>Watermark Options</h4>
+                                    <p>NASA branding is always applied. Customize position, size, and style below.</p>
+                                </div>
+                            </div>
+
+                            <!-- Watermark Style Settings -->
+                            <div class="watermark-settings">
+                                <div class="watermark-setting-group">
+                                    <label for="watermark-position">Position</label>
+                                    <select id="watermark-position">
+                                        <option value="bottom-right">Bottom Right</option>
+                                        <option value="bottom-left">Bottom Left</option>
+                                        <option value="top-right">Top Right</option>
+                                        <option value="top-left">Top Left</option>
+                                        <option value="center">Center</option>
+                                    </select>
+                                </div>
+                                <div class="watermark-setting-group">
+                                    <label for="watermark-size">Size</label>
+                                    <select id="watermark-size">
+                                        <option value="small">Small</option>
+                                        <option value="medium" selected>Medium</option>
+                                        <option value="large">Large</option>
+                                    </select>
+                                </div>
+                                <div class="watermark-setting-group">
+                                    <label for="watermark-opacity">Opacity</label>
+                                    <select id="watermark-opacity">
+                                        <option value="light">Light (30%)</option>
+                                        <option value="medium" selected>Medium (50%)</option>
+                                        <option value="strong">Strong (70%)</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <!-- Watermark Content Options -->
+                            <div class="watermark-options">
+                                <label class="watermark-chip required">
+                                    <input type="checkbox" value="nasa" checked disabled>
+                                    NASA AI IMAGE (Required)
+                                </label>
+                                <label class="watermark-chip selected">
+                                    <input type="checkbox" value="internal" checked>
+                                    Internal Use Only
+                                </label>
+                                <label class="watermark-chip">
+                                    <input type="checkbox" value="no_distribute">
+                                    Do Not Distribute
+                                </label>
+                                <label class="watermark-chip selected">
+                                    <input type="checkbox" value="user_footer" checked>
+                                    User & Timestamp
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Generation Loading Indicator -->
+                    <div id="generation-loading" class="generation-loading hidden">
+                        <div class="loading-content">
+                            <div class="nasa-loader">
+                                <img src="/static/images/nasa-meatball.png" alt="NASA" class="loader-logo">
+                                <div class="loader-ring"></div>
+                            </div>
+                            <h3 class="loading-title">Generating Your Image</h3>
+                            <p class="loading-message">NASA AI is creating your image. This may take a moment...</p>
+                            <div class="loading-progress">
+                                <div class="progress-bar"></div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Result Preview (Single Image) -->
+                    <div id="result-preview" class="result-preview hidden">
+                        <div class="result-header">
+                            <h3>Generated Image</h3>
+                        </div>
+                        <div class="result-image-container">
+                            <img id="result-image" src="" alt="Generated image">
+                        </div>
+                        <div class="result-details">
+                            <p class="result-prompt"><strong>Prompt:</strong> <span id="result-prompt-text"></span></p>
+                            <div class="result-meta">
+                                <span class="result-meta-item" id="result-aspect-ratio"></span>
+                                <span class="result-meta-item" id="result-resolution"></span>
+                                <span class="result-meta-item" id="result-model"></span>
+                                <span class="result-meta-item" id="result-style"></span>
+                                <span class="result-meta-item" id="result-timestamp"></span>
+                            </div>
+                            <div class="result-actions">
+                                <button id="share-result-btn" class="btn btn-secondary">Remove from Shared Gallery</button>
+                                <button id="generate-another-btn" class="btn btn-ghost">New Image</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Batch Results Preview (Multiple Images) -->
+                    <div id="batch-results" class="result-preview hidden">
+                        <div class="result-header">
+                            <h3>Generated Images</h3>
+                            <span id="batch-count" class="batch-count"></span>
+                        </div>
+                        <div class="result-details">
+                            <p class="result-prompt"><strong>Prompt:</strong> <span id="batch-prompt-text"></span></p>
+                            <div class="result-meta">
+                                <span class="result-meta-item" id="batch-aspect-ratio"></span>
+                                <span class="result-meta-item" id="batch-resolution"></span>
+                                <span class="result-meta-item" id="batch-model"></span>
+                                <span class="result-meta-item" id="batch-style"></span>
+                            </div>
+                        </div>
+                        <div id="batch-results-grid" class="batch-results-grid"></div>
+                        <div class="result-details">
+                            <div class="result-actions">
+                                <button id="batch-generate-another-btn" class="btn btn-ghost">Generate More</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div id="generate-error" class="error-message hidden"></div>
+                </div>
+            </section>
+
+            <!-- My Images Tab -->
+            <section id="tab-my-images" class="tab-content hidden">
+                <div class="content-header">
+                    <h2>My Images</h2>
+                    <p>Your generated image library</p>
+                </div>
+
+                <div id="my-images-loading" class="loading-state">
+                    <div class="spinner-large"></div>
+                    <p>Loading your images...</p>
+                </div>
+
+                <div id="my-images-empty" class="empty-state hidden">
+                    <span class="empty-icon">&#128444;</span>
+                    <h3>No images yet</h3>
+                    <p>Images you generate will appear here</p>
+                    <button class="btn btn-primary" data-tab="generate">Create Your First Image</button>
+                </div>
+
+                <div id="my-images-grid" class="image-grid hidden"></div>
+            </section>
+
+            <!-- Shared Gallery Tab -->
+            <section id="tab-shared-gallery" class="tab-content hidden">
+                <div class="content-header">
+                    <h2>Shared Gallery</h2>
+                    <p>Discover images shared by NASA colleagues</p>
+                </div>
+
+                <div id="shared-gallery-loading" class="loading-state">
+                    <div class="spinner-large"></div>
+                    <p>Loading shared images...</p>
+                </div>
+
+                <div id="shared-gallery-empty" class="empty-state hidden">
+                    <span class="empty-icon">&#127760;</span>
+                    <h3>No shared images yet</h3>
+                    <p>Be the first to share an image with the gallery</p>
+                </div>
+
+                <div id="shared-gallery-grid" class="image-grid hidden"></div>
+            </section>
+
+            <!-- Get Started Tab -->
+            <section id="tab-get-started" class="tab-content hidden">
+                <div class="content-header">
+                    <h2>Get Started</h2>
+                    <p>Learn how to create AI-generated imagery for NASA projects</p>
+                </div>
+
+                <div class="info-content">
+                    <div class="info-card">
+                        <div class="info-card-icon">1</div>
+                        <div class="info-card-content">
+                            <h3>Write Your Prompt</h3>
+                            <p>Describe the image you want to create in detail. Be specific about subjects, settings, lighting, style, and any NASA-relevant context. For example: "A photorealistic rendering of the James Webb Space Telescope observing distant galaxies, with Earth visible in the background."</p>
+                        </div>
+                    </div>
+
+                    <div class="info-card">
+                        <div class="info-card-icon">2</div>
+                        <div class="info-card-content">
+                            <h3>Choose Your Settings</h3>
+                            <p>Select an aspect ratio that fits your needs: Square (1:1) for social media, Landscape (16:9) for presentations, or Portrait (9:16) for mobile displays. Choose between Vivid style for dramatic, eye-catching images or Natural style for realistic photography.</p>
+                        </div>
+                    </div>
+
+                    <div class="info-card">
+                        <div class="info-card-icon">3</div>
+                        <div class="info-card-content">
+                            <h3>Configure Watermarks</h3>
+                            <p>All images include mandatory NASA branding. You can also add "Internal Use Only" or "Do Not Distribute" watermarks, plus optional user and timestamp information for tracking purposes.</p>
+                        </div>
+                    </div>
+
+                    <div class="info-card">
+                        <div class="info-card-icon">4</div>
+                        <div class="info-card-content">
+                            <h3>Generate & Share</h3>
+                            <p>Click Generate to create your image. All images are automatically shared to the gallery by default so colleagues can discover and reuse great prompts. You can opt out of sharing from the image details view.</p>
+                        </div>
+                    </div>
+
+                    <div class="info-card highlight">
+                        <div class="info-card-icon">&#128161;</div>
+                        <div class="info-card-content">
+                            <h3>Pro Tips</h3>
+                            <ul>
+                                <li>Use specific, descriptive language for better results</li>
+                                <li>Reference real NASA missions, spacecraft, or celestial objects</li>
+                                <li>Browse the Shared Gallery for prompt inspiration</li>
+                                <li>Use "Make Similar Image" on any image to remix ideas</li>
+                                <li>Upload an existing image for modifications using Image-to-Image mode</li>
+                            </ul>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Usage Tab -->
+            <section id="tab-usage" class="tab-content hidden">
+                <div class="content-header">
+                    <h2>Usage & Account</h2>
+                    <p>Your account information and usage statistics</p>
+                </div>
+
+                <div class="info-content">
+                    <!-- Account Information -->
+                    <div class="info-card">
+                        <div class="info-card-icon">&#128100;</div>
+                        <div class="info-card-content">
+                            <h3>Account Information</h3>
+                            <div class="usage-stats-grid">
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">Email</span>
+                                    <span id="usage-email" class="usage-stat-value">—</span>
+                                </div>
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">User ID</span>
+                                    <span id="usage-user-id" class="usage-stat-value">—</span>
+                                </div>
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">Account Created</span>
+                                    <span id="usage-account-created" class="usage-stat-value">—</span>
+                                </div>
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">Last Active</span>
+                                    <span id="usage-last-active" class="usage-stat-value">—</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Generation Statistics -->
+                    <div class="info-card highlight">
+                        <div class="info-card-icon">&#127912;</div>
+                        <div class="info-card-content">
+                            <h3>Generation Statistics</h3>
+                            <div class="usage-stats-grid stats-highlight">
+                                <div class="usage-stat-item stat-large">
+                                    <span id="usage-total-images" class="usage-stat-value-large">0</span>
+                                    <span class="usage-stat-label">Total Images Generated</span>
+                                </div>
+                                <div class="usage-stat-item stat-large">
+                                    <span id="usage-shared-images" class="usage-stat-value-large">0</span>
+                                    <span class="usage-stat-label">Images Shared</span>
+                                </div>
+                                <div class="usage-stat-item stat-large">
+                                    <span id="usage-today-images" class="usage-stat-value-large">0</span>
+                                    <span class="usage-stat-label">Generated Today</span>
+                                </div>
+                                <div class="usage-stat-item stat-large">
+                                    <span id="usage-this-week" class="usage-stat-value-large">0</span>
+                                    <span class="usage-stat-label">Generated This Week</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Usage by Mode -->
+                    <div class="info-card">
+                        <div class="info-card-icon">&#128200;</div>
+                        <div class="info-card-content">
+                            <h3>Usage by Mode</h3>
+                            <div class="usage-stats-grid">
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">Text-to-Image</span>
+                                    <span id="usage-text-to-image" class="usage-stat-value">0</span>
+                                </div>
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">Image-to-Image</span>
+                                    <span id="usage-image-to-image" class="usage-stat-value">0</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Usage by Model -->
+                    <div class="info-card">
+                        <div class="info-card-icon">&#129302;</div>
+                        <div class="info-card-content">
+                            <h3>Usage by Model</h3>
+                            <div class="usage-stats-grid">
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">Gemini 2.5 Flash</span>
+                                    <span id="usage-model-flash" class="usage-stat-value">0</span>
+                                </div>
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">Gemini 3 Pro</span>
+                                    <span id="usage-model-pro" class="usage-stat-value">0</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Rate Limits -->
+                    <div class="info-card">
+                        <div class="info-card-icon">&#9201;</div>
+                        <div class="info-card-content">
+                            <h3>Rate Limits</h3>
+                            <div class="usage-stats-grid">
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">Images This Minute</span>
+                                    <span id="usage-rate-minute" class="usage-stat-value">0 / 10</span>
+                                </div>
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">Images This Hour</span>
+                                    <span id="usage-rate-hour" class="usage-stat-value">0 / 50</span>
+                                </div>
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">Images Today</span>
+                                    <span id="usage-rate-day" class="usage-stat-value">0 / 200</span>
+                                </div>
+                            </div>
+                            <p class="usage-note">Rate limits reset at the start of each period. Contact support if you need higher limits for a project.</p>
+                        </div>
+                    </div>
+
+                    <!-- Storage -->
+                    <div class="info-card">
+                        <div class="info-card-icon">&#128190;</div>
+                        <div class="info-card-content">
+                            <h3>Storage</h3>
+                            <div class="usage-stats-grid">
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">Storage Used</span>
+                                    <span id="usage-storage-used" class="usage-stat-value">0 MB</span>
+                                </div>
+                                <div class="usage-stat-item">
+                                    <span class="usage-stat-label">Storage Limit</span>
+                                    <span id="usage-storage-limit" class="usage-stat-value">1 GB</span>
+                                </div>
+                            </div>
+                            <div class="storage-bar-container">
+                                <div id="usage-storage-bar" class="storage-bar" style="width: 0%"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Help Tab -->
+            <section id="tab-help" class="tab-content hidden">
+                <div class="content-header">
+                    <h2>Help & Support</h2>
+                    <p>Get assistance with the NASA Image Generator</p>
+                </div>
+
+                <div class="info-content">
+                    <div class="help-hero">
+                        <h3>Welcome to NASA AI Image Generator</h3>
+                        <p>Thank you for using the NASA Image Generator, developed by the NASA Goddard Chief AI Office (CAIO). This tool leverages advanced AI to help NASA teams create compelling visual content for presentations, communications, educational materials, and mission support.</p>
+                    </div>
+
+                    <div class="info-card">
+                        <div class="info-card-icon">&#128231;</div>
+                        <div class="info-card-content">
+                            <h3>Contact Support</h3>
+                            <p>If you encounter any issues or have questions about the NASA Image Generator, please reach out to our support team:</p>
+                            <p class="contact-email"><strong>Email:</strong> <a href="mailto:help@goddard.nasa.gov">help@goddard.nasa.gov</a></p>
+                            <p>Please include your NASA email address and a description of your issue. We typically respond within 1-2 business days.</p>
+                        </div>
+                    </div>
+
+                    <div class="info-card">
+                        <div class="info-card-icon">&#128221;</div>
+                        <div class="info-card-content">
+                            <h3>Usage Guidelines</h3>
+                            <ul>
+                                <li>All generated images are for <strong>internal NASA use only</strong></li>
+                                <li>Images are watermarked and logged for compliance</li>
+                                <li>Do not use for creating misleading or deceptive content</li>
+                                <li>Respect intellectual property and copyright guidelines</li>
+                                <li>Report any inappropriate outputs to the support team</li>
+                            </ul>
+                        </div>
+                    </div>
+
+                    <div class="info-card">
+                        <div class="info-card-icon">&#128202;</div>
+                        <div class="info-card-content">
+                            <h3>Rate Limits</h3>
+                            <p>To ensure fair access for all NASA personnel, the following limits apply:</p>
+                            <ul>
+                                <li><strong>10 images per minute</strong></li>
+                                <li><strong>50 images per hour</strong></li>
+                                <li><strong>200 images per day</strong></li>
+                            </ul>
+                            <p>If you need higher limits for a specific project, contact support.</p>
+                        </div>
+                    </div>
+
+                    <div class="info-card">
+                        <div class="info-card-icon">&#127891;</div>
+                        <div class="info-card-content">
+                            <h3>Training & Resources</h3>
+                            <p>Want to learn more about AI image generation and prompt engineering?</p>
+                            <ul>
+                                <li>NASA AI Literacy Training (coming soon)</li>
+                                <li>Prompt Engineering Best Practices Guide</li>
+                                <li>CAIO AI Tools Webinar Series</li>
+                            </ul>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+        </main>
+    </div>
+
+    <!-- Image Detail Modal -->
+    <div id="image-modal" class="modal hidden">
+        <div class="modal-backdrop"></div>
+        <div class="modal-content">
+            <button class="modal-close">&times;</button>
+            <div class="modal-image-container">
+                <img id="modal-image" src="" alt="Full size image">
+            </div>
+            <div class="modal-details">
+                <h3>Image Details</h3>
+                <div class="detail-row">
+                    <span class="detail-label">Prompt</span>
+                    <span id="modal-prompt" class="detail-value"></span>
+                </div>
+                <div class="detail-row">
+                    <span class="detail-label">Aspect Ratio</span>
+                    <span id="modal-aspect-ratio" class="detail-value"></span>
+                </div>
+                <div class="detail-row">
+                    <span class="detail-label">Resolution</span>
+                    <span id="modal-resolution" class="detail-value"></span>
+                </div>
+                <div class="detail-row">
+                    <span class="detail-label">Model</span>
+                    <span id="modal-model" class="detail-value"></span>
+                </div>
+                <div class="detail-row">
+                    <span class="detail-label">Style</span>
+                    <span id="modal-style" class="detail-value"></span>
+                </div>
+                <div class="detail-row">
+                    <span class="detail-label">Watermarks</span>
+                    <span id="modal-watermarks" class="detail-value"></span>
+                </div>
+                <div id="modal-source-row" class="detail-row hidden">
+                    <span class="detail-label">Source Image</span>
+                    <div id="modal-source-container" class="source-image-container">
+                        <img id="modal-source-image" src="" alt="Source image" class="source-image-thumb">
+                        <span class="source-label">Image-to-Image</span>
+                    </div>
+                </div>
+                <div class="detail-row">
+                    <span class="detail-label">Created</span>
+                    <span id="modal-created" class="detail-value"></span>
+                </div>
+                <div class="detail-row hidden" id="modal-creator-row">
+                    <span class="detail-label">Created by</span>
+                    <span id="modal-creator" class="detail-value"></span>
+                </div>
+                <div class="modal-actions">
+                    <button id="modal-view-btn" class="btn btn-primary btn-full">
+                        <span>&#128269;</span> View Full Image
+                    </button>
+                    <button id="modal-similar-btn" class="btn btn-secondary btn-full">
+                        <span>&#10024;</span> Make Similar Image
+                    </button>
+                </div>
+                <div class="modal-actions" id="modal-owner-actions">
+                    <button id="modal-share-btn" class="btn btn-secondary btn-full">
+                        <span id="modal-share-text">Remove from Gallery</span>
+                    </button>
+                    <button id="modal-delete-btn" class="btn btn-danger btn-full">Delete Image</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Fullscreen Image Viewer -->
+    <div id="fullscreen-viewer" class="fullscreen-viewer hidden">
+        <div class="fullscreen-toolbar">
+            <div class="toolbar-left">
+                <span id="fullscreen-counter" class="toolbar-counter">1 / 1</span>
+            </div>
+            <div class="toolbar-center">
+                <button id="fullscreen-prev" class="toolbar-btn" title="Previous Image">
+                    <span>&#8592;</span>
+                </button>
+                <button id="fullscreen-next" class="toolbar-btn" title="Next Image">
+                    <span>&#8594;</span>
+                </button>
+            </div>
+            <div class="toolbar-right">
+                <button id="fullscreen-download" class="toolbar-btn" title="Download Image">
+                    <span>&#8681;</span> Download
+                </button>
+                <button id="fullscreen-close" class="toolbar-btn toolbar-btn-close" title="Close">
+                    <span>&#10005;</span>
+                </button>
+            </div>
+        </div>
+        <div class="fullscreen-image-container">
+            <img id="fullscreen-image" src="" alt="Full size image">
+        </div>
+    </div>
+
+    <!-- Footer Notice -->
+    <footer class="footer-notice">
+        All generated content is watermarked and logged for compliance. Images are for internal NASA use only.
+    </footer>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>
