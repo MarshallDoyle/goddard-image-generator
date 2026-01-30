@@ -16,6 +16,16 @@ import base64
 from datetime import datetime, timedelta, UTC
 from functools import wraps
 from io import BytesIO
+from contextlib import contextmanager
+
+# PostgreSQL support (optional)
+try:
+    import psycopg2
+    from psycopg2 import pool
+    from psycopg2.extras import RealDictCursor
+    POSTGRES_AVAILABLE = True
+except ImportError:
+    POSTGRES_AVAILABLE = False
 
 from flask import (
     Flask,
@@ -48,6 +58,23 @@ app.secret_key = os.getenv("FLASK_SECRET_KEY", secrets.token_hex(32))
 UPLOAD_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
 DATABASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nasa_imagery.db")
 MAX_PROMPT_LENGTH = 1000
+
+# Database Configuration
+DATABASE_TYPE = os.getenv("DATABASE_TYPE", "sqlite").lower()
+
+# PostgreSQL Configuration
+POSTGRES_HOST = os.getenv("POSTGRES_HOST", "localhost")
+POSTGRES_PORT = int(os.getenv("POSTGRES_PORT", "5432"))
+POSTGRES_DB = os.getenv("POSTGRES_DB", "nasa_imagery")
+POSTGRES_USER = os.getenv("POSTGRES_USER", "postgres")
+POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "")
+
+# Connection Pool Settings
+POOL_MIN_CONNECTIONS = int(os.getenv("POOL_MIN_CONNECTIONS", "2"))
+POOL_MAX_CONNECTIONS = int(os.getenv("POOL_MAX_CONNECTIONS", "10"))
+
+# Global connection pool for PostgreSQL
+_connection_pool = None
 
 # Gemini API Configuration
 GEMINI_MODELS = {
@@ -98,12 +125,42 @@ gemini_client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
 # Database Setup
 # =============================================================================
 
+def init_connection_pool():
+    """Initialize PostgreSQL connection pool."""
+    global _connection_pool
+    if DATABASE_TYPE == "postgres":
+        if not POSTGRES_AVAILABLE:
+            raise RuntimeError("PostgreSQL requested but psycopg2 is not installed")
+        _connection_pool = pool.ThreadedConnectionPool(
+            POOL_MIN_CONNECTIONS,
+            POOL_MAX_CONNECTIONS,
+            host=POSTGRES_HOST,
+            port=POSTGRES_PORT,
+            database=POSTGRES_DB,
+            user=POSTGRES_USER,
+            password=POSTGRES_PASSWORD
+        )
+
+
 def get_db():
     """Get database connection for current request."""
     if "db" not in g:
-        g.db = sqlite3.connect(DATABASE)
-        g.db.row_factory = sqlite3.Row
+        if DATABASE_TYPE == "postgres":
+            if _connection_pool is None:
+                raise RuntimeError("PostgreSQL connection pool not initialized")
+            g.db = _connection_pool.getconn()
+        else:
+            g.db = sqlite3.connect(DATABASE)
+            g.db.row_factory = sqlite3.Row
     return g.db
+
+
+def get_cursor(db):
+    """Get cursor with appropriate row factory for the database type."""
+    if DATABASE_TYPE == "postgres":
+        return db.cursor(cursor_factory=RealDictCursor)
+    else:
+        return db.cursor()
 
 
 @app.teardown_appcontext
@@ -111,11 +168,21 @@ def close_db(exception):
     """Close database connection at end of request."""
     db = g.pop("db", None)
     if db is not None:
-        db.close()
+        if DATABASE_TYPE == "postgres" and _connection_pool is not None:
+            _connection_pool.putconn(db)
+        else:
+            db.close()
 
 
-def init_db():
-    """Initialize the database schema."""
+def adapt_query(query):
+    """Convert SQLite-style placeholders to PostgreSQL-style if needed."""
+    if DATABASE_TYPE == "postgres":
+        return query.replace("?", "%s")
+    return query
+
+
+def init_db_sqlite():
+    """Initialize SQLite database schema."""
     db = sqlite3.connect(DATABASE)
     cursor = db.cursor()
 
@@ -180,6 +247,95 @@ def init_db():
     db.close()
 
 
+def init_db_postgres():
+    """Initialize PostgreSQL database schema."""
+    if not POSTGRES_AVAILABLE:
+        raise RuntimeError("PostgreSQL requested but psycopg2 is not installed")
+
+    conn = psycopg2.connect(
+        host=POSTGRES_HOST,
+        port=POSTGRES_PORT,
+        database=POSTGRES_DB,
+        user=POSTGRES_USER,
+        password=POSTGRES_PASSWORD
+    )
+    cursor = conn.cursor()
+
+    # Users table with PostgreSQL types
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id UUID PRIMARY KEY,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            last_login TIMESTAMP WITH TIME ZONE
+        )
+    """)
+
+    # Generated images table with PostgreSQL types
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS images (
+            id UUID PRIMARY KEY,
+            user_id UUID NOT NULL REFERENCES users(id),
+            filename TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            aspect_ratio TEXT NOT NULL DEFAULT '1:1',
+            resolution TEXT NOT NULL DEFAULT '1K',
+            model TEXT NOT NULL DEFAULT 'flash',
+            style TEXT NOT NULL DEFAULT 'none',
+            generation_mode TEXT DEFAULT 'text-to-image',
+            source_image_id TEXT,
+            watermarks TEXT NOT NULL,
+            shared BOOLEAN DEFAULT TRUE,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    # Generation logs table with PostgreSQL types
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS generation_logs (
+            id SERIAL PRIMARY KEY,
+            user_id UUID NOT NULL,
+            prompt TEXT NOT NULL,
+            watermarks TEXT NOT NULL,
+            ip_address TEXT,
+            user_agent TEXT,
+            timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            status TEXT NOT NULL,
+            error_message TEXT
+        )
+    """)
+
+    # One-time codes table with PostgreSQL types
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS auth_codes (
+            id SERIAL PRIMARY KEY,
+            email TEXT NOT NULL,
+            code TEXT NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            used BOOLEAN DEFAULT FALSE
+        )
+    """)
+
+    # Create performance indexes
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_images_user_id ON images(user_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_images_created_at ON images(created_at)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_images_shared ON images(shared)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_generation_logs_user_id ON generation_logs(user_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_generation_logs_timestamp ON generation_logs(timestamp)")
+
+    conn.commit()
+    conn.close()
+
+
+def init_db():
+    """Initialize the database schema based on DATABASE_TYPE."""
+    if DATABASE_TYPE == "postgres":
+        init_db_postgres()
+    else:
+        init_db_sqlite()
+
+
 # =============================================================================
 # Authentication
 # =============================================================================
@@ -220,10 +376,10 @@ def register():
         return jsonify({"error": "Password must be at least 8 characters"}), 400
 
     db = get_db()
-    cursor = db.cursor()
+    cursor = get_cursor(db)
 
     # Check if user exists
-    cursor.execute("SELECT id FROM users WHERE email = ?", (email,))
+    cursor.execute(adapt_query("SELECT id FROM users WHERE email = ?"), (email,))
     if cursor.fetchone():
         return jsonify({"error": "Email already registered"}), 400
 
@@ -232,7 +388,7 @@ def register():
     password_hash = generate_password_hash(password)
 
     cursor.execute(
-        "INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)",
+        adapt_query("INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)"),
         (user_id, email, password_hash)
     )
     db.commit()
@@ -255,9 +411,9 @@ def login():
     dev_password = os.getenv("DEV_AUTH_PASSWORD")
 
     db = get_db()
-    cursor = db.cursor()
+    cursor = get_cursor(db)
 
-    cursor.execute("SELECT id, password_hash FROM users WHERE email = ?", (email,))
+    cursor.execute(adapt_query("SELECT id, password_hash FROM users WHERE email = ?"), (email,))
     user = cursor.fetchone()
 
     if not user:
@@ -266,7 +422,7 @@ def login():
             user_id = str(uuid.uuid4())
             password_hash = generate_password_hash(password)
             cursor.execute(
-                "INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)",
+                adapt_query("INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)"),
                 (user_id, email, password_hash)
             )
             db.commit()
@@ -283,7 +439,7 @@ def login():
 
         # Update last login
         cursor.execute(
-            "UPDATE users SET last_login = ? WHERE id = ?",
+            adapt_query("UPDATE users SET last_login = ? WHERE id = ?"),
             (datetime.now(UTC), user["id"])
         )
         db.commit()
@@ -319,11 +475,11 @@ def auth_status():
 def log_generation(user_id, prompt, watermarks, status, error_message=None):
     """Log image generation attempt for audit purposes."""
     db = get_db()
-    cursor = db.cursor()
+    cursor = get_cursor(db)
     cursor.execute(
-        """INSERT INTO generation_logs
+        adapt_query("""INSERT INTO generation_logs
            (user_id, prompt, watermarks, ip_address, user_agent, status, error_message)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?)"""),
         (
             user_id,
             prompt,
@@ -450,7 +606,7 @@ def generate_image():
         generated_images = []
         model_name = GEMINI_MODELS[model_type]
         db = get_db()
-        cursor = db.cursor()
+        cursor = get_cursor(db)
         timestamp = datetime.now(UTC)
 
         for i in range(num_images):
@@ -505,11 +661,12 @@ def generate_image():
             # Save watermarked image as PNG to preserve quality
             watermarked_image.save(filepath, "PNG")
 
-            # Save metadata to database (shared=1 by default - opt-out model)
+            # Save metadata to database (shared=TRUE by default - opt-out model)
+            shared_value = True if DATABASE_TYPE == "postgres" else 1
             cursor.execute(
-                """INSERT INTO images
+                adapt_query("""INSERT INTO images
                    (id, user_id, filename, prompt, aspect_ratio, resolution, model, style, generation_mode, source_image_id, watermarks, shared, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""),
                 (
                     image_id,
                     user_id,
@@ -522,6 +679,7 @@ def generate_image():
                     generation_mode,
                     source_image_filename,  # Store filename of source image
                     ",".join(watermark_options),
+                    shared_value,
                     timestamp
                 )
             )
@@ -601,11 +759,11 @@ def get_my_images():
     """Get all images for the current user."""
     user_id = session["user_id"]
     db = get_db()
-    cursor = db.cursor()
+    cursor = get_cursor(db)
 
     cursor.execute(
-        """SELECT id, filename, prompt, aspect_ratio, resolution, model, style, generation_mode, source_image_id, watermarks, shared, created_at
-           FROM images WHERE user_id = ? ORDER BY created_at DESC""",
+        adapt_query("""SELECT id, filename, prompt, aspect_ratio, resolution, model, style, generation_mode, source_image_id, watermarks, shared, created_at
+           FROM images WHERE user_id = ? ORDER BY created_at DESC"""),
         (user_id,)
     )
 
@@ -635,14 +793,16 @@ def get_my_images():
 def get_community_images():
     """Get all shared community images."""
     db = get_db()
-    cursor = db.cursor()
+    cursor = get_cursor(db)
 
+    # Use TRUE for PostgreSQL, 1 for SQLite
+    shared_check = "TRUE" if DATABASE_TYPE == "postgres" else "1"
     cursor.execute(
-        """SELECT i.id, i.filename, i.prompt, i.aspect_ratio, i.resolution, i.model, i.style,
+        f"""SELECT i.id, i.filename, i.prompt, i.aspect_ratio, i.resolution, i.model, i.style,
                   i.generation_mode, i.source_image_id, i.watermarks, i.created_at, u.email
            FROM images i
            JOIN users u ON i.user_id = u.id
-           WHERE i.shared = 1
+           WHERE i.shared = {shared_check}
            ORDER BY i.created_at DESC
            LIMIT 100"""
     )
@@ -678,11 +838,11 @@ def get_image_details(image_id):
     """Get details for a specific image."""
     user_id = session["user_id"]
     db = get_db()
-    cursor = db.cursor()
+    cursor = get_cursor(db)
 
     cursor.execute(
-        """SELECT id, user_id, filename, prompt, aspect_ratio, resolution, model, style, generation_mode, source_image_id, watermarks, shared, created_at
-           FROM images WHERE id = ?""",
+        adapt_query("""SELECT id, user_id, filename, prompt, aspect_ratio, resolution, model, style, generation_mode, source_image_id, watermarks, shared, created_at
+           FROM images WHERE id = ?"""),
         (image_id,)
     )
 
@@ -718,11 +878,11 @@ def toggle_share_image(image_id):
     """Toggle sharing status of an image."""
     user_id = session["user_id"]
     db = get_db()
-    cursor = db.cursor()
+    cursor = get_cursor(db)
 
     # Verify ownership
     cursor.execute(
-        "SELECT user_id, shared FROM images WHERE id = ?",
+        adapt_query("SELECT user_id, shared FROM images WHERE id = ?"),
         (image_id,)
     )
     row = cursor.fetchone()
@@ -733,9 +893,14 @@ def toggle_share_image(image_id):
     if row["user_id"] != user_id:
         return jsonify({"error": "Access denied"}), 403
 
-    new_shared = 0 if row["shared"] else 1
+    # Handle boolean toggle for both SQLite (0/1) and PostgreSQL (True/False)
+    current_shared = row["shared"]
+    if DATABASE_TYPE == "postgres":
+        new_shared = not current_shared
+    else:
+        new_shared = 0 if current_shared else 1
     cursor.execute(
-        "UPDATE images SET shared = ? WHERE id = ?",
+        adapt_query("UPDATE images SET shared = ? WHERE id = ?"),
         (new_shared, image_id)
     )
     db.commit()
@@ -753,11 +918,11 @@ def delete_image(image_id):
     """Delete an image."""
     user_id = session["user_id"]
     db = get_db()
-    cursor = db.cursor()
+    cursor = get_cursor(db)
 
     # Verify ownership
     cursor.execute(
-        "SELECT user_id, filename FROM images WHERE id = ?",
+        adapt_query("SELECT user_id, filename FROM images WHERE id = ?"),
         (image_id,)
     )
     row = cursor.fetchone()
@@ -774,7 +939,7 @@ def delete_image(image_id):
         os.remove(filepath)
 
     # Delete database record
-    cursor.execute("DELETE FROM images WHERE id = ?", (image_id,))
+    cursor.execute(adapt_query("DELETE FROM images WHERE id = ?"), (image_id,))
     db.commit()
 
     return jsonify({"success": True, "message": "Image deleted"})
@@ -791,11 +956,11 @@ def get_usage_stats():
     user_id = session["user_id"]
     email = session.get("email", "")
     db = get_db()
-    cursor = db.cursor()
+    cursor = get_cursor(db)
 
     # Get user info
     cursor.execute(
-        "SELECT created_at, last_login FROM users WHERE id = ?",
+        adapt_query("SELECT created_at, last_login FROM users WHERE id = ?"),
         (user_id,)
     )
     user_row = cursor.fetchone()
@@ -804,22 +969,25 @@ def get_usage_stats():
 
     # Get total images count
     cursor.execute(
-        "SELECT COUNT(*) as count FROM images WHERE user_id = ?",
+        adapt_query("SELECT COUNT(*) as count FROM images WHERE user_id = ?"),
         (user_id,)
     )
     total_images = cursor.fetchone()["count"]
 
-    # Get shared images count
+    # Get shared images count - use TRUE for PostgreSQL, 1 for SQLite
+    shared_check = "TRUE" if DATABASE_TYPE == "postgres" else "1"
     cursor.execute(
-        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND shared = 1",
+        adapt_query(f"SELECT COUNT(*) as count FROM images WHERE user_id = ? AND shared = {shared_check}"),
         (user_id,)
     )
     shared_images = cursor.fetchone()["count"]
 
     # Get images generated today
+    # PostgreSQL uses DATE() function same as SQLite
     today = datetime.now(UTC).strftime("%Y-%m-%d")
+    date_func = "DATE" if DATABASE_TYPE == "postgres" else "date"
     cursor.execute(
-        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND date(created_at) = ?",
+        adapt_query(f"SELECT COUNT(*) as count FROM images WHERE user_id = ? AND {date_func}(created_at) = ?"),
         (user_id, today)
     )
     today_images = cursor.fetchone()["count"]
@@ -827,33 +995,33 @@ def get_usage_stats():
     # Get images generated this week
     week_ago = (datetime.now(UTC) - timedelta(days=7)).strftime("%Y-%m-%d")
     cursor.execute(
-        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND date(created_at) >= ?",
+        adapt_query(f"SELECT COUNT(*) as count FROM images WHERE user_id = ? AND {date_func}(created_at) >= ?"),
         (user_id, week_ago)
     )
     week_images = cursor.fetchone()["count"]
 
     # Get usage by mode
     cursor.execute(
-        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND generation_mode = 'text-to-image'",
+        adapt_query("SELECT COUNT(*) as count FROM images WHERE user_id = ? AND generation_mode = 'text-to-image'"),
         (user_id,)
     )
     text_to_image = cursor.fetchone()["count"]
 
     cursor.execute(
-        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND generation_mode = 'image-to-image'",
+        adapt_query("SELECT COUNT(*) as count FROM images WHERE user_id = ? AND generation_mode = 'image-to-image'"),
         (user_id,)
     )
     image_to_image = cursor.fetchone()["count"]
 
     # Get usage by model
     cursor.execute(
-        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND model = 'flash'",
+        adapt_query("SELECT COUNT(*) as count FROM images WHERE user_id = ? AND model = 'flash'"),
         (user_id,)
     )
     model_flash = cursor.fetchone()["count"]
 
     cursor.execute(
-        "SELECT COUNT(*) as count FROM images WHERE user_id = ? AND model = 'pro'",
+        adapt_query("SELECT COUNT(*) as count FROM images WHERE user_id = ? AND model = 'pro'"),
         (user_id,)
     )
     model_pro = cursor.fetchone()["count"]
@@ -864,19 +1032,19 @@ def get_usage_stats():
     hour_ago = (now - timedelta(hours=1)).isoformat()
 
     cursor.execute(
-        "SELECT COUNT(*) as count FROM generation_logs WHERE user_id = ? AND timestamp >= ? AND status = 'success'",
+        adapt_query("SELECT COUNT(*) as count FROM generation_logs WHERE user_id = ? AND timestamp >= ? AND status = 'success'"),
         (user_id, minute_ago)
     )
     rate_minute = cursor.fetchone()["count"]
 
     cursor.execute(
-        "SELECT COUNT(*) as count FROM generation_logs WHERE user_id = ? AND timestamp >= ? AND status = 'success'",
+        adapt_query("SELECT COUNT(*) as count FROM generation_logs WHERE user_id = ? AND timestamp >= ? AND status = 'success'"),
         (user_id, hour_ago)
     )
     rate_hour = cursor.fetchone()["count"]
 
     cursor.execute(
-        "SELECT COUNT(*) as count FROM generation_logs WHERE user_id = ? AND date(timestamp) = ? AND status = 'success'",
+        adapt_query(f"SELECT COUNT(*) as count FROM generation_logs WHERE user_id = ? AND {date_func}(timestamp) = ? AND status = 'success'"),
         (user_id, today)
     )
     rate_day = cursor.fetchone()["count"]
@@ -884,7 +1052,7 @@ def get_usage_stats():
     # Calculate storage used (approximate based on file sizes)
     storage_used = 0
     cursor.execute(
-        "SELECT filename FROM images WHERE user_id = ?",
+        adapt_query("SELECT filename FROM images WHERE user_id = ?"),
         (user_id,)
     )
     for row in cursor.fetchall():
@@ -948,12 +1116,23 @@ def internal_error(e):
 # Application Entry Point
 # =============================================================================
 
+# Initialize database when module is imported (required for WSGI servers like gunicorn)
+if DATABASE_TYPE == "postgres":
+    init_connection_pool()
+init_db()
+
 if __name__ == "__main__":
-    init_db()
     print("=" * 60)
     print("NASA AI Image Generator - Development Server")
+    print("=" * 60)
+    print(f"Database backend: {DATABASE_TYPE.upper()}")
+    if DATABASE_TYPE == "postgres":
+        print(f"PostgreSQL: {POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}")
+        print(f"Connection pool: {POOL_MIN_CONNECTIONS}-{POOL_MAX_CONNECTIONS} connections")
+    else:
+        print(f"SQLite database: {DATABASE}")
     print("=" * 60)
     print("WARNING: This is a development server.")
     print("TODO: Replace auth stub with NASA SSO/CAC for production")
     print("=" * 60)
-    app.run(debug=True, host="0.0.0.0", port=5001)
+    app.run(debug=os.getenv("FLASK_DEBUG", "0") == "1", host="0.0.0.0", port=5001)

@@ -1,0 +1,45 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nasa_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-nasa_imagery}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nasa_admin} -d ${POSTGRES_DB:-nasa_imagery}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  web:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # Database configuration
+      DATABASE_TYPE: postgres
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-nasa_imagery}
+      POSTGRES_USER: ${POSTGRES_USER:-nasa_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POOL_MIN_CONNECTIONS: ${POOL_MIN_CONNECTIONS:-2}
+      POOL_MAX_CONNECTIONS: ${POOL_MAX_CONNECTIONS:-10}
+      # Application configuration
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:?GOOGLE_API_KEY is required}
+      FLASK_SECRET_KEY: ${FLASK_SECRET_KEY:?FLASK_SECRET_KEY is required}
+      DEV_AUTH_PASSWORD: ${DEV_AUTH_PASSWORD:-nasa2024dev}
+      FLASK_DEBUG: ${FLASK_DEBUG:-0}
+    volumes:
+      - uploads_data:/app/uploads
+    ports:
+      - "5001:5001"
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  uploads_data:
