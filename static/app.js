@@ -364,7 +364,8 @@
         currentImageId: null,
         currentImageData: null,
         isGenerating: false,
-        uploadedImages: []  // Array of base64 images for multi-image support
+        uploadedImages: [],  // Array of base64 images for multi-image support
+        pendingOAuthError: null  // Error message from OAuth redirect
     };
 
     // ==========================================================================
@@ -538,6 +539,25 @@
     // ==========================================================================
 
     async function checkAuthStatus() {
+        // Check for OAuth error redirects
+        const urlParams = new URLSearchParams(window.location.search);
+        const oauthError = urlParams.get('error');
+        if (oauthError) {
+            // Clean up URL
+            window.history.replaceState({}, document.title, window.location.pathname);
+
+            // Show appropriate error message
+            const errorMessages = {
+                'oauth_failed': 'GitHub authentication failed. Please try again.',
+                'no_email': 'Could not retrieve email from GitHub. Please ensure your email is public or verified.',
+                'nasa_email_required': 'A @nasa.gov email address is required for GitHub login.'
+            };
+            const errorMsg = errorMessages[oauthError] || 'Authentication failed. Please try again.';
+
+            // Store error to show after login screen renders
+            state.pendingOAuthError = errorMsg;
+        }
+
         try {
             const data = await api('/api/auth/status');
             if (data.authenticated) {
@@ -595,6 +615,12 @@
         elements.loginError.classList.add('hidden');
         elements.emailInput.value = '';
         elements.passwordInput.value = '';
+
+        // Show pending OAuth error if any
+        if (state.pendingOAuthError) {
+            showError(elements.loginError, state.pendingOAuthError);
+            state.pendingOAuthError = null;
+        }
     }
 
     function showApp() {
@@ -1483,6 +1509,22 @@
     function capitalizeFirst(str) {
         if (!str) return '';
         return str.charAt(0).toUpperCase() + str.slice(1);
+    }
+
+    function formatDate(dateStr) {
+        if (!dateStr) return '—';
+        try {
+            const date = new Date(dateStr);
+            return date.toLocaleDateString('en-US', {
+                year: 'numeric',
+                month: 'short',
+                day: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit'
+            });
+        } catch (e) {
+            return dateStr;
+        }
     }
 
     function updateCharCount() {

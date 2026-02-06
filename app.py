@@ -42,9 +42,11 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from dotenv import load_dotenv
 from PIL import Image
 
-# Google Gemini API
-from google import genai
-from google.genai import types
+# LiteLLM via OpenAI-compatible client
+from openai import OpenAI
+
+# GitHub OAuth
+from authlib.integrations.flask_client import OAuth
 
 from watermark import apply_watermarks, validate_watermark_options
 
@@ -76,10 +78,10 @@ POOL_MAX_CONNECTIONS = int(os.getenv("POOL_MAX_CONNECTIONS", "10"))
 # Global connection pool for PostgreSQL
 _connection_pool = None
 
-# Gemini API Configuration
-GEMINI_MODELS = {
-    "flash": "gemini-2.5-flash-image",  # Fast, efficient text-to-image
-    "pro": "gemini-3-pro-image-preview"  # Advanced high-quality generation
+# LiteLLM Model Mapping
+LITELLM_MODELS = {
+    "flash": "gemini-flash-image",
+    "pro": "gemini-pro-image"
 }
 DEFAULT_MODEL = "flash"
 
@@ -117,8 +119,23 @@ limiter = Limiter(
     storage_uri="memory://",
 )
 
-# Google Gemini client
-gemini_client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
+# LiteLLM client (OpenAI-compatible endpoint)
+litellm_client = OpenAI(
+    api_key=os.getenv("LITELLM_API_KEY", "sk-litellm-master"),
+    base_url=os.getenv("LITELLM_BASE_URL", "http://localhost:4000")
+)
+
+# GitHub OAuth setup
+oauth = OAuth(app)
+github = oauth.register(
+    name='github',
+    client_id=os.getenv("GITHUB_CLIENT_ID"),
+    client_secret=os.getenv("GITHUB_CLIENT_SECRET"),
+    access_token_url='https://github.com/login/oauth/access_token',
+    authorize_url='https://github.com/login/oauth/authorize',
+    api_base_url='https://api.github.com/',
+    client_kwargs={'scope': 'user:email read:user'},
+)
 
 
 # =============================================================================
@@ -468,6 +485,85 @@ def auth_status():
     return jsonify({"authenticated": False})
 
 
+@app.route("/api/auth/github")
+def github_login():
+    """Initiate GitHub OAuth flow."""
+    if not os.getenv("GITHUB_CLIENT_ID"):
+        return jsonify({"error": "GitHub OAuth not configured"}), 500
+    redirect_uri = request.url_root.rstrip('/') + '/api/auth/github/callback'
+    return github.authorize_redirect(redirect_uri)
+
+
+@app.route("/api/auth/github/callback")
+def github_callback():
+    """Handle GitHub OAuth callback."""
+    try:
+        token = github.authorize_access_token()
+        resp = github.get('user', token=token)
+        github_user = resp.json()
+
+        # Get user emails
+        emails_resp = github.get('user/emails', token=token)
+        emails = emails_resp.json()
+
+        # Find primary email or first verified email
+        email = None
+        for e in emails:
+            if e.get('primary') and e.get('verified'):
+                email = e['email'].lower()
+                break
+        if not email:
+            for e in emails:
+                if e.get('verified'):
+                    email = e['email'].lower()
+                    break
+        if not email:
+            email = github_user.get('email', '').lower()
+
+        if not email:
+            return redirect("/?error=no_email")
+
+        # Check for NASA email requirement
+        require_nasa = os.getenv("REQUIRE_NASA_EMAIL", "false").lower() == "true"
+        if require_nasa and not email.endswith("@nasa.gov"):
+            return redirect("/?error=nasa_email_required")
+
+        db = get_db()
+        cursor = get_cursor(db)
+
+        # Check if user exists
+        cursor.execute(adapt_query("SELECT id FROM users WHERE email = ?"), (email,))
+        user = cursor.fetchone()
+
+        if user:
+            user_id = user["id"]
+            # Update last login
+            cursor.execute(
+                adapt_query("UPDATE users SET last_login = ? WHERE id = ?"),
+                (datetime.now(UTC), user_id)
+            )
+        else:
+            # Create new user (no password for OAuth users)
+            user_id = str(uuid.uuid4())
+            cursor.execute(
+                adapt_query("INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)"),
+                (user_id, email, "oauth:github")
+            )
+
+        db.commit()
+
+        session["user_id"] = user_id
+        session["email"] = email
+
+        return redirect("/")
+
+    except Exception as e:
+        print(f"[ERROR] GitHub OAuth failed: {e}")
+        import traceback
+        traceback.print_exc()
+        return redirect("/?error=oauth_failed")
+
+
 # =============================================================================
 # Image Generation
 # =============================================================================
@@ -556,29 +652,28 @@ def generate_image():
         return jsonify({"error": f"Invalid resolution. Allowed: {ALLOWED_RESOLUTIONS}"}), 400
 
     # Validate model
-    if model_type not in GEMINI_MODELS:
+    if model_type not in LITELLM_MODELS:
         model_type = DEFAULT_MODEL
 
     # ENFORCE mandatory watermarks - server-side validation
     watermark_options = validate_watermark_options(watermark_options)
 
     try:
-        # Prepare generation config
-        generation_config = types.GenerateContentConfig(
-            response_modalities=['TEXT', 'IMAGE']
-        )
-
         # For image-to-image, process and save source images (supports multiple)
-        source_images = []
+        source_images_base64 = []
         source_image_filenames = []
         if generation_mode == "image-to-image" and source_images_data:
             for idx, img_data in enumerate(source_images_data[:4]):  # Max 4 source images
                 # Decode base64 image
                 if "," in img_data:
-                    img_data = img_data.split(",")[1]
-                image_bytes = base64.b64decode(img_data)
+                    # Extract the base64 part after the data URL prefix
+                    img_base64 = img_data.split(",")[1]
+                else:
+                    img_base64 = img_data
+
+                image_bytes = base64.b64decode(img_base64)
                 source_img = Image.open(BytesIO(image_bytes))
-                source_images.append(source_img)
+                source_images_base64.append(img_data if "," in img_data else f"data:image/png;base64,{img_base64}")
 
                 # Save each source image for reference
                 source_img_id = str(uuid.uuid4())
@@ -604,40 +699,76 @@ def generate_image():
 
         # Generate images (batch support)
         generated_images = []
-        model_name = GEMINI_MODELS[model_type]
+        model_name = LITELLM_MODELS[model_type]
         db = get_db()
         cursor = get_cursor(db)
         timestamp = datetime.now(UTC)
 
         for i in range(num_images):
-            # Prepare content for generation
-            contents = []
+            # Build messages for LiteLLM (OpenAI-compatible format)
+            messages = []
 
-            # For image-to-image, include all source images
-            for source_img in source_images:
-                contents.append(source_img)
+            # For image-to-image, include source images in the message
+            if source_images_base64:
+                content = []
+                for img_base64 in source_images_base64:
+                    content.append({
+                        "type": "image_url",
+                        "image_url": {"url": img_base64}
+                    })
+                content.append({"type": "text", "text": full_prompt})
+                messages.append({"role": "user", "content": content})
+            else:
+                messages.append({"role": "user", "content": full_prompt})
 
-            # Add the text prompt
-            contents.append(full_prompt)
-
-            # Call Google Gemini API
-            response = gemini_client.models.generate_content(
+            # Call LiteLLM via OpenAI-compatible API
+            response = litellm_client.chat.completions.create(
                 model=model_name,
-                contents=contents,
-                config=generation_config
+                messages=messages,
+                modalities=["text", "image"]
             )
 
             # Extract generated image from response
             generated_image = None
             response_text = None
 
-            for part in response.candidates[0].content.parts:
-                if part.inline_data is not None:
-                    # Decode the image data
-                    image_bytes = part.inline_data.data
-                    generated_image = Image.open(BytesIO(image_bytes))
-                elif part.text is not None:
-                    response_text = part.text
+            # Parse the response content
+            choice = response.choices[0]
+            message = choice.message
+
+            # LiteLLM returns images in message.images array (v1.77.0+)
+            if hasattr(message, 'images') and message.images:
+                img_data = message.images[0]
+                if isinstance(img_data, dict):
+                    img_url = img_data.get("image_url", {}).get("url", "")
+                    if img_url.startswith("data:"):
+                        img_base64 = img_url.split(",")[1]
+                        image_bytes = base64.b64decode(img_base64)
+                        generated_image = Image.open(BytesIO(image_bytes))
+
+            # Also get text content if present
+            content = message.content
+            if isinstance(content, str) and content:
+                if content.startswith("data:image"):
+                    # Fallback: content itself might be the image
+                    if generated_image is None:
+                        img_base64 = content.split(",")[1]
+                        image_bytes = base64.b64decode(img_base64)
+                        generated_image = Image.open(BytesIO(image_bytes))
+                else:
+                    response_text = content
+            elif isinstance(content, list):
+                # Handle multimodal response format
+                for part in content:
+                    if isinstance(part, dict):
+                        if part.get("type") == "image_url" and generated_image is None:
+                            img_url = part.get("image_url", {}).get("url", "")
+                            if img_url.startswith("data:"):
+                                img_base64 = img_url.split(",")[1]
+                                image_bytes = base64.b64decode(img_base64)
+                                generated_image = Image.open(BytesIO(image_bytes))
+                        elif part.get("type") == "text":
+                            response_text = part.get("text")
 
             if generated_image is None:
                 raise Exception("No image was generated. The API may have returned only text.")
