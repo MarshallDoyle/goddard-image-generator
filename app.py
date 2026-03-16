@@ -49,8 +49,8 @@ from PIL import Image
 from google import genai
 from google.genai import types
 
-# LiteLLM (proxy mode - used by regular users)
-import litellm
+# OpenAI SDK (used for LiteLLM proxy calls - regular users)
+from openai import OpenAI
 
 # GitHub OAuth
 from authlib.integrations.flask_client import OAuth
@@ -675,8 +675,14 @@ def generate_image_via_proxy(model_name: str, prompt: str, source_images: list[I
     """Generate image via LiteLLM proxy (standard user mode).
 
     Routes through the LiteLLM proxy using the OpenAI-compatible API,
-    matching ChatGSFC's routing pattern.
+    matching ChatGSFC's routing pattern. Uses the openai SDK to call the
+    proxy as a plain HTTP endpoint (avoids litellm resolving models locally).
     """
+    client = OpenAI(
+        base_url=f"{LITELLM_BASE_URL}/v1",
+        api_key=LITELLM_API_KEY,
+    )
+
     messages_content = []
 
     # For image-to-image, include source images as base64
@@ -692,12 +698,9 @@ def generate_image_via_proxy(model_name: str, prompt: str, source_images: list[I
 
     messages_content.append({"type": "text", "text": prompt})
 
-    response = litellm.completion(
+    response = client.chat.completions.create(
         model=model_name,
         messages=[{"role": "user", "content": messages_content}],
-        api_base=LITELLM_BASE_URL,
-        api_key=LITELLM_API_KEY,
-        response_format={"type": "text"},
     )
 
     generated_image = None
