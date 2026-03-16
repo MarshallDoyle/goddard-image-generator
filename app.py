@@ -3,12 +3,15 @@ NASA AI Image Generator - Flask Backend
 Internal NASA AI Image Generation Web Application
 
 Powered by Google Gemini API for image generation.
+Supports LiteLLM proxy routing for production deployments.
 
 TODO: Replace authentication stub with NASA SSO/CAC integration
 """
 
 import os
+import re
 import uuid
+import logging
 import sqlite3
 import hashlib
 import secrets
@@ -42,13 +45,57 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from dotenv import load_dotenv
 from PIL import Image
 
-# LiteLLM via OpenAI-compatible client
-from openai import OpenAI
+# Google Gemini API (direct mode - used by admins)
+from google import genai
+from google.genai import types
+
+# LiteLLM (proxy mode - used by regular users)
+import litellm
 
 # GitHub OAuth
 from authlib.integrations.flask_client import OAuth
 
 from watermark import apply_watermarks, validate_watermark_options
+
+logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# Helper Utilities (adapted from chatgsfc-helpers)
+# =============================================================================
+
+def get_env_var(name: str, default: str | None = None) -> str:
+    """Safely retrieve environment variable with optional default.
+    Raises RuntimeError if not set and no default provided."""
+    value = os.getenv(name) or default
+    if value is None:
+        raise RuntimeError(f"Env var {name} must be set")
+    return value
+
+
+def load_comma_separated_var(name: str) -> list[str] | None:
+    """Load a comma-separated env var into a list. Returns None if empty/unset."""
+    value = get_env_var(name, default="")
+    if value == "":
+        return None
+    return [v.strip().lower() for v in value.split(",")]
+
+
+def is_admin_user(email: str) -> bool:
+    """Check if the given email is in the admin users list."""
+    if not email or ADMIN_USER_EMAILS is None:
+        return False
+    return email.lower() in ADMIN_USER_EMAILS
+
+
+def tableize(name: str) -> str:
+    """Convert a string into a valid PostgreSQL identifier."""
+    name = re.sub(r"[^a-zA-Z0-9_]+", "_", name)
+    name = name.lower()
+    name = re.sub(r"_+", "_", name).strip("_")
+    if name and not name[0].isalpha():
+        name = "col_" + name
+    return name
 
 # Load environment variables
 load_dotenv()
@@ -78,10 +125,20 @@ POOL_MAX_CONNECTIONS = int(os.getenv("POOL_MAX_CONNECTIONS", "10"))
 # Global connection pool for PostgreSQL
 _connection_pool = None
 
-# LiteLLM Model Mapping
-LITELLM_MODELS = {
-    "flash": "gemini-flash-image",
-    "pro": "gemini-pro-image"
+# Admin and access control (adapted from chatgsfc-helpers user_middleware)
+ADMIN_USER_EMAILS = load_comma_separated_var("ADMIN_USER_EMAILS")
+APPROVED_USER_EMAILS = load_comma_separated_var("APPROVED_USER_EMAILS")
+
+# LiteLLM Proxy Configuration
+LITELLM_BASE_URL = os.getenv("LITELLM_BASE_URL", "").strip()
+LITELLM_API_KEY = os.getenv("LITELLM_API_KEY", "")
+USE_LITELLM_PROXY = bool(LITELLM_BASE_URL)
+
+# Gemini API Configuration
+# Model names match the ChatGSFC LiteLLM config naming convention
+GEMINI_MODELS = {
+    "flash": "gemini-2.5-flash-image",      # Fast, efficient text-to-image
+    "pro": "gemini-3-pro-image-preview"      # Advanced high-quality generation
 }
 DEFAULT_MODEL = "flash"
 
@@ -119,11 +176,12 @@ limiter = Limiter(
     storage_uri="memory://",
 )
 
-# LiteLLM client (OpenAI-compatible endpoint)
-litellm_client = OpenAI(
-    api_key=os.getenv("LITELLM_API_KEY", "sk-litellm-master"),
-    base_url=os.getenv("LITELLM_BASE_URL", "http://localhost:4000")
-)
+# Google Gemini client (direct API - used by admins or when no LiteLLM proxy)
+gemini_client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
+
+# Configure LiteLLM for proxy routing
+if USE_LITELLM_PROXY:
+    logger.info("LiteLLM proxy enabled at %s", LITELLM_BASE_URL)
 
 # GitHub OAuth setup
 oauth = OAuth(app)
@@ -477,10 +535,13 @@ def logout():
 def auth_status():
     """Check current authentication status."""
     if "user_id" in session:
+        email = session.get("email", "")
         return jsonify({
             "authenticated": True,
             "user_id": session["user_id"],
-            "email": session.get("email", "")
+            "email": email,
+            "is_admin": is_admin_user(email),
+            "routing": "direct" if is_admin_user(email) or not USE_LITELLM_PROXY else "litellm_proxy"
         })
     return jsonify({"authenticated": False})
 
@@ -589,18 +650,103 @@ def log_generation(user_id, prompt, watermarks, status, error_message=None):
     db.commit()
 
 
+def generate_image_direct(model_name: str, contents: list, generation_config) -> tuple[Image.Image | None, str | None]:
+    """Generate image using direct Google Gemini API (admin / fallback mode)."""
+    response = gemini_client.models.generate_content(
+        model=model_name,
+        contents=contents,
+        config=generation_config
+    )
+
+    generated_image = None
+    response_text = None
+
+    for part in response.candidates[0].content.parts:
+        if part.inline_data is not None:
+            image_bytes = part.inline_data.data
+            generated_image = Image.open(BytesIO(image_bytes))
+        elif part.text is not None:
+            response_text = part.text
+
+    return generated_image, response_text
+
+
+def generate_image_via_proxy(model_name: str, prompt: str, source_images: list[Image.Image] | None = None) -> tuple[Image.Image | None, str | None]:
+    """Generate image via LiteLLM proxy (standard user mode).
+
+    Routes through the LiteLLM proxy using the OpenAI-compatible API,
+    matching ChatGSFC's routing pattern.
+    """
+    messages_content = []
+
+    # For image-to-image, include source images as base64
+    if source_images:
+        for src_img in source_images:
+            buffered = BytesIO()
+            src_img.save(buffered, format="PNG")
+            img_b64 = base64.b64encode(buffered.getvalue()).decode("utf-8")
+            messages_content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{img_b64}"}
+            })
+
+    messages_content.append({"type": "text", "text": prompt})
+
+    response = litellm.completion(
+        model=model_name,
+        messages=[{"role": "user", "content": messages_content}],
+        api_base=LITELLM_BASE_URL,
+        api_key=LITELLM_API_KEY,
+        response_format={"type": "text"},
+    )
+
+    generated_image = None
+    response_text = None
+
+    # LiteLLM returns OpenAI-compatible response
+    choice = response.choices[0]
+    if hasattr(choice.message, "content") and choice.message.content:
+        content = choice.message.content
+        # Check if response contains image data (base64 inline)
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict):
+                    if part.get("type") == "image_url":
+                        img_data = part["image_url"]["url"]
+                        if img_data.startswith("data:"):
+                            img_data = img_data.split(",", 1)[1]
+                        image_bytes = base64.b64decode(img_data)
+                        generated_image = Image.open(BytesIO(image_bytes))
+                    elif part.get("type") == "text":
+                        response_text = part["text"]
+        elif isinstance(content, str):
+            # May be base64 image data or text
+            response_text = content
+
+    # If litellm returned image data in a different format, try to extract
+    if generated_image is None and hasattr(response, "_hidden_params"):
+        # Some providers return image data in additional fields
+        pass
+
+    return generated_image, response_text
+
+
 @app.route("/api/generate", methods=["POST"])
 @login_required
 @limiter.limit("10 per minute")
 def generate_image():
     """
-    Generate an AI image using Google Gemini API with mandatory watermarks.
-    Supports both text-to-image and image-to-image generation.
-    Supports batch generation (1-4 images at a time).
+    Generate an AI image with mandatory watermarks.
+    Routes through LiteLLM proxy for regular users.
+    Admins can use direct Gemini API for testing/debugging.
     """
     data = request.get_json()
     user_id = session["user_id"]
     email = session.get("email", user_id)
+
+    # Determine routing: admins use direct API, others use LiteLLM proxy
+    admin_mode = is_admin_user(email)
+    use_direct = admin_mode or not USE_LITELLM_PROXY
 
     # Extract and validate parameters
     prompt = data.get("prompt", "").strip()
@@ -652,7 +798,7 @@ def generate_image():
         return jsonify({"error": f"Invalid resolution. Allowed: {ALLOWED_RESOLUTIONS}"}), 400
 
     # Validate model
-    if model_type not in LITELLM_MODELS:
+    if model_type not in GEMINI_MODELS:
         model_type = DEFAULT_MODEL
 
     # ENFORCE mandatory watermarks - server-side validation
@@ -660,20 +806,16 @@ def generate_image():
 
     try:
         # For image-to-image, process and save source images (supports multiple)
-        source_images_base64 = []
+        source_images = []
         source_image_filenames = []
         if generation_mode == "image-to-image" and source_images_data:
             for idx, img_data in enumerate(source_images_data[:4]):  # Max 4 source images
                 # Decode base64 image
                 if "," in img_data:
-                    # Extract the base64 part after the data URL prefix
-                    img_base64 = img_data.split(",")[1]
-                else:
-                    img_base64 = img_data
-
-                image_bytes = base64.b64decode(img_base64)
+                    img_data = img_data.split(",")[1]
+                image_bytes = base64.b64decode(img_data)
                 source_img = Image.open(BytesIO(image_bytes))
-                source_images_base64.append(img_data if "," in img_data else f"data:image/png;base64,{img_base64}")
+                source_images.append(source_img)
 
                 # Save each source image for reference
                 source_img_id = str(uuid.uuid4())
@@ -699,76 +841,51 @@ def generate_image():
 
         # Generate images (batch support)
         generated_images = []
-        model_name = LITELLM_MODELS[model_type]
+        model_name = GEMINI_MODELS[model_type]
         db = get_db()
         cursor = get_cursor(db)
         timestamp = datetime.now(UTC)
+        routing_method = "direct" if use_direct else "litellm_proxy"
 
         for i in range(num_images):
-            # Build messages for LiteLLM (OpenAI-compatible format)
-            messages = []
-
-            # For image-to-image, include source images in the message
-            if source_images_base64:
-                content = []
-                for img_base64 in source_images_base64:
-                    content.append({
-                        "type": "image_url",
-                        "image_url": {"url": img_base64}
-                    })
-                content.append({"type": "text", "text": full_prompt})
-                messages.append({"role": "user", "content": content})
-            else:
-                messages.append({"role": "user", "content": full_prompt})
-
-            # Call LiteLLM via OpenAI-compatible API
-            response = litellm_client.chat.completions.create(
-                model=model_name,
-                messages=messages,
-                modalities=["text", "image"]
-            )
-
-            # Extract generated image from response
             generated_image = None
             response_text = None
 
-            # Parse the response content
-            choice = response.choices[0]
-            message = choice.message
+            if use_direct:
+                # Direct Gemini API (admin mode or no proxy configured)
+                generation_config = types.GenerateContentConfig(
+                    response_modalities=['TEXT', 'IMAGE']
+                )
+                contents = []
+                for source_img in source_images:
+                    contents.append(source_img)
+                contents.append(full_prompt)
 
-            # LiteLLM returns images in message.images array (v1.77.0+)
-            if hasattr(message, 'images') and message.images:
-                img_data = message.images[0]
-                if isinstance(img_data, dict):
-                    img_url = img_data.get("image_url", {}).get("url", "")
-                    if img_url.startswith("data:"):
-                        img_base64 = img_url.split(",")[1]
-                        image_bytes = base64.b64decode(img_base64)
-                        generated_image = Image.open(BytesIO(image_bytes))
+                generated_image, response_text = generate_image_direct(
+                    model_name, contents, generation_config
+                )
+            else:
+                # LiteLLM Proxy (standard user mode)
+                try:
+                    generated_image, response_text = generate_image_via_proxy(
+                        model_name, full_prompt,
+                        source_images=source_images if source_images else None
+                    )
+                except Exception as proxy_err:
+                    logger.warning("LiteLLM proxy failed, falling back to direct: %s", proxy_err)
+                    # Fallback to direct API if proxy fails
+                    generation_config = types.GenerateContentConfig(
+                        response_modalities=['TEXT', 'IMAGE']
+                    )
+                    contents = []
+                    for source_img in source_images:
+                        contents.append(source_img)
+                    contents.append(full_prompt)
 
-            # Also get text content if present
-            content = message.content
-            if isinstance(content, str) and content:
-                if content.startswith("data:image"):
-                    # Fallback: content itself might be the image
-                    if generated_image is None:
-                        img_base64 = content.split(",")[1]
-                        image_bytes = base64.b64decode(img_base64)
-                        generated_image = Image.open(BytesIO(image_bytes))
-                else:
-                    response_text = content
-            elif isinstance(content, list):
-                # Handle multimodal response format
-                for part in content:
-                    if isinstance(part, dict):
-                        if part.get("type") == "image_url" and generated_image is None:
-                            img_url = part.get("image_url", {}).get("url", "")
-                            if img_url.startswith("data:"):
-                                img_base64 = img_url.split(",")[1]
-                                image_bytes = base64.b64decode(img_base64)
-                                generated_image = Image.open(BytesIO(image_bytes))
-                        elif part.get("type") == "text":
-                            response_text = part.get("text")
+                    generated_image, response_text = generate_image_direct(
+                        model_name, contents, generation_config
+                    )
+                    routing_method = "direct_fallback"
 
             if generated_image is None:
                 raise Exception("No image was generated. The API may have returned only text.")
@@ -828,7 +945,8 @@ def generate_image():
                 "source_image_url": f"/uploads/{source_image_filename}" if source_image_filename else None,
                 "watermarks": watermark_options,
                 "shared": True,
-                "created_at": timestamp.isoformat()
+                "created_at": timestamp.isoformat(),
+                "routing": routing_method
             })
 
         db.commit()
@@ -851,10 +969,7 @@ def generate_image():
 
     except Exception as e:
         error_msg = str(e)
-        # Print full error to console for debugging
-        print(f"[ERROR] Image generation failed: {error_msg}")
-        import traceback
-        traceback.print_exc()
+        logger.error("Image generation failed: %s", error_msg, exc_info=True)
 
         log_generation(user_id, prompt, watermark_options, "error", error_msg)
 
@@ -1262,6 +1377,8 @@ if __name__ == "__main__":
         print(f"Connection pool: {POOL_MIN_CONNECTIONS}-{POOL_MAX_CONNECTIONS} connections")
     else:
         print(f"SQLite database: {DATABASE}")
+    print(f"LiteLLM proxy: {'ENABLED at ' + LITELLM_BASE_URL if USE_LITELLM_PROXY else 'DISABLED (direct Gemini API)'}")
+    print(f"Admin emails: {ADMIN_USER_EMAILS or 'none configured'}")
     print("=" * 60)
     print("WARNING: This is a development server.")
     print("TODO: Replace auth stub with NASA SSO/CAC for production")

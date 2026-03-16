@@ -7,10 +7,14 @@ from PIL import Image, ImageDraw, ImageFont
 from datetime import datetime
 import os
 
+# Path to the official NASA AI Generated Content watermark icon
+AI_WATERMARK_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "static", "images", "AI-watermark.png"
+)
+
 
 def get_font(size: int) -> ImageFont.FreeTypeFont:
     """Get a font, falling back to default if custom fonts unavailable."""
-    # Try common system fonts
     font_paths = [
         "/System/Library/Fonts/Helvetica.ttc",  # macOS
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",  # Linux
@@ -25,11 +29,17 @@ def get_font(size: int) -> ImageFont.FreeTypeFont:
             except Exception:
                 continue
 
-    # Fallback to default
     try:
         return ImageFont.truetype("arial.ttf", size)
     except Exception:
         return ImageFont.load_default()
+
+
+def _load_ai_watermark_icon(target_size: int) -> Image.Image:
+    """Load and resize the official AI Generated Content watermark icon."""
+    icon = Image.open(AI_WATERMARK_PATH).convert("RGBA")
+    icon = icon.resize((target_size, target_size), Image.LANCZOS)
+    return icon
 
 
 def apply_watermarks(
@@ -86,11 +96,11 @@ def apply_watermarks(
     }
     size_mult = size_multipliers.get(size, 1.0)
 
-    # Opacity values (alpha 0-255)
+    # Opacity values (alpha 0-255) - higher because the AI watermark icon is already semi-translucent
     opacity_values = {
-        "light": 77,    # 30%
-        "medium": 128,  # 50%
-        "strong": 179   # 70%
+        "light": 102,   # 40%
+        "medium": 153,  # 60%
+        "strong": 255   # 100%
     }
     alpha = opacity_values.get(opacity, 128)
 
@@ -101,7 +111,6 @@ def apply_watermarks(
 
     font_main = get_font(base_font_size)
     font_small = get_font(small_font_size)
-    font_large = get_font(large_font_size)
 
     # Colors with opacity
     watermark_color = (255, 255, 255, alpha)
@@ -110,38 +119,51 @@ def apply_watermarks(
     # Padding from edges
     padding = int(20 * size_mult)
 
-    # Calculate position coordinates for main watermark
-    def get_position_coords(text_width, text_height, pos):
+    # Calculate position coordinates for a watermark element
+    def get_position_coords(elem_width, elem_height, pos):
         """Calculate x, y coordinates based on position setting."""
         if pos == "bottom-right":
-            return width - text_width - padding, height - text_height - padding
+            return width - elem_width - padding, height - elem_height - padding
         elif pos == "bottom-left":
-            return padding, height - text_height - padding
+            return padding, height - elem_height - padding
         elif pos == "top-right":
-            return width - text_width - padding, padding
+            return width - elem_width - padding, padding
         elif pos == "top-left":
             return padding, padding
         elif pos == "center":
-            return (width - text_width) // 2, (height - text_height) // 2
+            return (width - elem_width) // 2, (height - elem_height) // 2
         else:
-            return width - text_width - padding, height - text_height - padding
+            return width - elem_width - padding, height - elem_height - padding
 
-    # 1. MANDATORY NASA AI IMAGE Watermark
-    nasa_text = "NASA AI IMAGE"
-    bbox = draw.textbbox((0, 0), nasa_text, font=font_large)
-    text_width = bbox[2] - bbox[0]
-    text_height = bbox[3] - bbox[1]
+    # 1. MANDATORY "AI GENERATED CONTENT" icon watermark
+    # Size the icon relative to the shorter image dimension
+    icon_size = int(min(width, height) * 0.12 * size_mult)
+    icon_size = max(48, min(icon_size, 300))  # clamp between 48-300px
 
-    x, y = get_position_coords(text_width, text_height, position)
+    try:
+        ai_icon = _load_ai_watermark_icon(icon_size)
+        # Apply opacity to the icon
+        icon_with_opacity = ai_icon.copy()
+        icon_alpha = icon_with_opacity.split()[3]
+        icon_alpha = icon_alpha.point(lambda p: int(p * (alpha / 255.0)))
+        icon_with_opacity.putalpha(icon_alpha)
 
-    # Draw shadow
-    draw.text((x + 2, y + 2), nasa_text, font=font_large, fill=shadow_color)
-    # Draw text
-    draw.text((x, y), nasa_text, font=font_large, fill=watermark_color)
+        x, y = get_position_coords(icon_size, icon_size, position)
+        overlay.paste(icon_with_opacity, (x, y), icon_with_opacity)
+    except Exception:
+        # Fallback to text if icon fails to load
+        font_large = get_font(large_font_size)
+        nasa_text = "AI GENERATED CONTENT"
+        bbox = draw.textbbox((0, 0), nasa_text, font=font_large)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        x, y = get_position_coords(tw, th, position)
+        draw.text((x + 2, y + 2), nasa_text, font=font_large, fill=shadow_color)
+        draw.text((x, y), nasa_text, font=font_large, fill=watermark_color)
+        icon_size = th  # for secondary placement offset
 
     # Store main watermark position for secondary text placement
     main_x, main_y = x, y
-    main_height = text_height
+    main_height = icon_size
 
     # 2. "INTERNAL USE ONLY" watermark (below or above main watermark depending on position)
     if "internal" in watermark_options:
@@ -152,14 +174,14 @@ def apply_watermarks(
 
         if position.startswith("bottom"):
             # Place above the main watermark
-            internal_x = main_x + (text_width - internal_width) // 2
+            internal_x = main_x + (icon_size - internal_width) // 2
             internal_y = main_y - internal_height - int(10 * size_mult)
         elif position.startswith("top"):
             # Place below the main watermark
-            internal_x = main_x + (text_width - internal_width) // 2
+            internal_x = main_x + (icon_size - internal_width) // 2
             internal_y = main_y + main_height + int(10 * size_mult)
         else:  # center
-            internal_x = main_x + (text_width - internal_width) // 2
+            internal_x = main_x + (icon_size - internal_width) // 2
             internal_y = main_y + main_height + int(10 * size_mult)
 
         draw.text((internal_x + 1, internal_y + 1), internal_text, font=font_main, fill=shadow_color)
